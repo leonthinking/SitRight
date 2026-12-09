@@ -61,6 +61,14 @@ enum ReminderNotificationAction: Equatable, Sendable {
     case snooze(cycleID: UUID)
 }
 
+enum ReminderNotificationDelivery: CaseIterable {
+    case initial, afterSnooze
+}
+
+enum ReminderNotificationSubmission {
+    case delivered, failed, deferred
+}
+
 @MainActor
 final class NotificationManager: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
     nonisolated static let reminderCategoryIdentifier = "SITRIGHT_ACTIVITY_REMINDER"
@@ -76,6 +84,7 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
     private let didBecomeActiveNotification: Notification.Name
     private var language: AppLanguage
     private var statusRevision = 0
+    private var authorizationRequest: Task<UNAuthorizationStatus, Error>?
     private var reminderActionHandler: ((ReminderNotificationAction) -> Void)?
     private var pendingReminderActions: [ReminderNotificationAction] = []
 
@@ -161,6 +170,7 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
     }
 
     func refreshAuthorizationStatus() {
+        guard authorizationRequest == nil else { return }
         let revision = beginStatusOperation()
         Task { @MainActor [weak self, client] in
             let status = await client.authorizationStatus()
@@ -170,23 +180,54 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
 
     func requestAuthorizationIfNeeded() {
         let revision = beginStatusOperation()
-        Task { @MainActor [weak self, client] in
-            let currentStatus = await client.authorizationStatus()
-
+        Task { @MainActor [weak self] in
+            guard let self else { return }
             do {
-                if currentStatus == .notDetermined {
-                    _ = try await client.requestAuthorization(options: [.alert, .sound])
-                }
-
-                let refreshedStatus = await client.authorizationStatus()
-                self?.applyAuthorizationStatus(refreshedStatus, revision: revision)
+                let status = try await self.authorizationStatusRequestingIfNeeded()
+                self.applyAuthorizationStatus(status, revision: revision)
             } catch {
-                self?.applyError(
+                self.applyError(
                     .authorizationFailed(error.localizedDescription),
                     revision: revision
                 )
             }
         }
+    }
+
+    private func authorizationStatusRequestingIfNeeded() async throws -> UNAuthorizationStatus {
+        if let authorizationRequest {
+            return try await authorizationRequest.value
+        }
+
+        let request = Task { @MainActor [client] in
+            let status = await client.authorizationStatus()
+            guard status == .notDetermined else { return status }
+            _ = try await client.requestAuthorization(options: [.alert, .sound])
+            return await client.authorizationStatus()
+        }
+        authorizationRequest = request
+        defer { authorizationRequest = nil }
+        return try await request.value
+    }
+
+    var canDeliverNotifications: Bool {
+        Self.allowsDelivery(authorizationStatus)
+    }
+
+    private static func allowsDelivery(_ status: UNAuthorizationStatus) -> Bool {
+        status == .authorized || status == .provisional
+    }
+
+    func sendTestNotification(soundEnabled: Bool, completion: @escaping (Bool) -> Void) {
+        deliverNotification(
+            cycleID: nil,
+            body: language.text(
+                "你已收到 SitRight 的测试通知。这不会影响提醒计时或活动记录。",
+                "SitRight sent this test notification without changing your timer or activity history."
+            ),
+            soundEnabled: soundEnabled,
+            shouldEnqueue: { true }
+        ) { completion($0 == .delivered) }
     }
 
     func deliverReminder(
@@ -208,6 +249,44 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
         soundEnabled: Bool,
         completion: @escaping (Bool) -> Void
     ) {
+        deliverReminder(
+            cycleID: cycleID, body: body, soundEnabled: soundEnabled, allowsSnooze: true, completion: completion
+        )
+    }
+
+    func deliverReminder(
+        cycleID: UUID, body: String, soundEnabled: Bool, allowsSnooze: Bool,
+        delivery: ReminderNotificationDelivery = .initial,
+        completion: @escaping (Bool) -> Void
+    ) {
+        deliverReminder(
+            cycleID: cycleID, body: body, soundEnabled: soundEnabled,
+            allowsSnooze: allowsSnooze, delivery: delivery, shouldEnqueue: { true }
+        ) { completion($0 == .delivered) }
+    }
+
+    func deliverReminder(
+        cycleID: UUID, body: String, soundEnabled: Bool, allowsSnooze: Bool,
+        delivery: ReminderNotificationDelivery,
+        shouldEnqueue: @escaping () -> Bool,
+        completion: @escaping (ReminderNotificationSubmission) -> Void
+    ) {
+        deliverNotification(
+            cycleID: cycleID, body: body, soundEnabled: soundEnabled,
+            allowsSnooze: allowsSnooze, delivery: delivery,
+            shouldEnqueue: shouldEnqueue, completion: completion
+        )
+    }
+
+    private func deliverNotification(
+        cycleID: UUID?,
+        body: String,
+        soundEnabled: Bool,
+        allowsSnooze: Bool = true,
+        delivery: ReminderNotificationDelivery = .initial,
+        shouldEnqueue: @escaping () -> Bool,
+        completion: @escaping (ReminderNotificationSubmission) -> Void
+    ) {
         let revision = beginStatusOperation()
         // Keep one localization context for the whole asynchronous delivery.
         // The body was produced in this same language by ReminderEngine, so a
@@ -215,46 +294,81 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
         // mixed-language notification.
         let deliveryLanguage = language
         Task { @MainActor [weak self, client] in
-            let status = await client.authorizationStatus()
-            self?.applyAuthorizationStatus(status, revision: revision)
+            guard let self else {
+                completion(.failed)
+                return
+            }
+            let status: UNAuthorizationStatus
+            do {
+                if cycleID == nil {
+                    status = try await self.authorizationStatusRequestingIfNeeded()
+                } else {
+                    status = await client.authorizationStatus()
+                }
+            } catch {
+                self.applyError(.authorizationFailed(error.localizedDescription), revision: revision)
+                completion(.failed)
+                return
+            }
+            self.applyAuthorizationStatus(status, revision: revision)
 
-            guard status == .authorized || status == .provisional else {
-                self?.applyError(.permissionUnavailable, revision: revision)
-                completion(false)
+            guard Self.allowsDelivery(status) else {
+                self.applyError(.permissionUnavailable, revision: revision)
+                completion(.failed)
                 return
             }
 
             let content = UNMutableNotificationContent()
             content.title = deliveryLanguage.text("SitRight 坐正", "SitRight")
-            content.subtitle = deliveryLanguage.text("活动提醒", "Activity reminder")
             content.body = body
-            content.categoryIdentifier = Self.reminderCategoryIdentifier(for: deliveryLanguage)
-            content.userInfo = [Self.cycleIDUserInfoKey: cycleID.uuidString]
+            let identifier: String
+            if let cycleID {
+                content.subtitle = deliveryLanguage.text("活动提醒", "Activity reminder")
+                content.categoryIdentifier = Self.reminderCategoryIdentifier(for: deliveryLanguage, allowsSnooze: allowsSnooze)
+                content.userInfo = [Self.cycleIDUserInfoKey: cycleID.uuidString]
+                identifier = Self.notificationIdentifier(for: cycleID, delivery: delivery)
+            } else {
+                content.subtitle = deliveryLanguage.text("试发提醒", "Test reminder")
+                identifier = "sitright-test-notification"
+            }
             if soundEnabled {
                 content.sound = .default
             }
 
             let request = UNNotificationRequest(
-                identifier: Self.notificationIdentifier(for: cycleID),
+                identifier: identifier,
                 content: content,
                 trigger: nil
             )
+            guard shouldEnqueue() else {
+                completion(.deferred)
+                return
+            }
             do {
                 try await client.add(request)
-                self?.clearError(revision: revision)
-                completion(true)
+                self.clearError(revision: revision)
+                completion(.delivered)
             } catch {
-                self?.applyError(
+                self.applyError(
                     .deliveryFailed(error.localizedDescription),
                     revision: revision
                 )
-                completion(false)
+                completion(.failed)
             }
         }
     }
 
     func cancelReminder(cycleID: UUID) {
-        let identifiers = [Self.notificationIdentifier(for: cycleID)]
+        removeNotifications(ReminderNotificationDelivery.allCases.map {
+            Self.notificationIdentifier(for: cycleID, delivery: $0)
+        })
+    }
+
+    func cancelReminder(cycleID: UUID, delivery: ReminderNotificationDelivery) {
+        removeNotifications([Self.notificationIdentifier(for: cycleID, delivery: delivery)])
+    }
+
+    private func removeNotifications(_ identifiers: [String]) {
         client.removePendingNotificationRequests(withIdentifiers: identifiers)
         client.removeDeliveredNotifications(withIdentifiers: identifiers)
     }
@@ -281,12 +395,14 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
 
     private static var reminderCategories: Set<UNNotificationCategory> {
         [
-            reminderCategory(language: .simplifiedChinese),
-            reminderCategory(language: .english)
+            reminderCategory(language: .simplifiedChinese, allowsSnooze: true),
+            reminderCategory(language: .english, allowsSnooze: true),
+            reminderCategory(language: .simplifiedChinese, allowsSnooze: false),
+            reminderCategory(language: .english, allowsSnooze: false)
         ]
     }
 
-    private static func reminderCategory(language: AppLanguage) -> UNNotificationCategory {
+    private static func reminderCategory(language: AppLanguage, allowsSnooze: Bool) -> UNNotificationCategory {
         let startAction = UNNotificationAction(
             identifier: startActionIdentifier,
             title: language.text("开始 1 分钟活动", "Start a 1-minute break"),
@@ -298,26 +414,24 @@ final class NotificationManager: NSObject, ObservableObject, UNUserNotificationC
             options: []
         )
         return UNNotificationCategory(
-            identifier: reminderCategoryIdentifier(for: language),
-            actions: [startAction, snoozeAction],
+            identifier: reminderCategoryIdentifier(for: language, allowsSnooze: allowsSnooze),
+            actions: allowsSnooze ? [startAction, snoozeAction] : [startAction],
             intentIdentifiers: [],
             options: []
         )
     }
 
-    private static func reminderCategoryIdentifier(for language: AppLanguage) -> String {
-        switch language.resolvedLanguage() {
-        case .systemDefault:
-            englishReminderCategoryIdentifier
-        case .simplifiedChinese:
-            reminderCategoryIdentifier
-        case .english:
-            englishReminderCategoryIdentifier
-        }
+    private static func reminderCategoryIdentifier(for language: AppLanguage, allowsSnooze: Bool) -> String {
+        let identifier = language.resolvedLanguage() == .simplifiedChinese
+            ? reminderCategoryIdentifier : englishReminderCategoryIdentifier
+        return allowsSnooze ? identifier : "\(identifier)_NO_SNOOZE"
     }
 
-    private static func notificationIdentifier(for cycleID: UUID) -> String {
-        "sitright-reminder-\(cycleID.uuidString.lowercased())"
+    private static func notificationIdentifier(
+        for cycleID: UUID, delivery: ReminderNotificationDelivery
+    ) -> String {
+        let identifier = "sitright-reminder-\(cycleID.uuidString.lowercased())"
+        return delivery == .initial ? identifier : "\(identifier)-snoozed"
     }
 
     private func beginStatusOperation() -> Int {

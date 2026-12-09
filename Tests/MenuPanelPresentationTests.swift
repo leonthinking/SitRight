@@ -840,6 +840,7 @@ final class MenuPanelPresentationTests: XCTestCase {
                 isGuiding: isGuiding,
                 isCompletion: isCompletion,
                 guideEndsAt: guideEndsAt,
+                completionClosesAt: isCompletion ? Date().addingTimeInterval(6) : nil,
                 onAction: { _ in },
                 layoutObserver: { element, frame in
                     layoutFrames[element] = frame
@@ -945,6 +946,22 @@ final class MenuPanelPresentationTests: XCTestCase {
 
             panel.close()
         }
+    }
+
+    @MainActor
+    func testAutomaticReminderPanelKeepsTheCurrentKeyboardFocus() throws {
+        let application = NSApplication.shared
+        let previousKeyWindow = application.keyWindow
+        let presenter = ReminderPresenter()
+        defer { presenter.dismiss() }
+
+        presenter.present(message: "Time to move") { _ in }
+        let panel = try XCTUnwrap(presenter.panel)
+
+        XCTAssertTrue(panel.styleMask.contains(.nonactivatingPanel))
+        XCTAssertTrue(panel.becomesKeyOnlyIfNeeded)
+        XCTAssertFalse(panel.isKeyWindow)
+        XCTAssertTrue(application.keyWindow === previousKeyWindow)
     }
 
     @MainActor
@@ -1090,6 +1107,8 @@ final class MenuPanelPresentationTests: XCTestCase {
             panel.contentViewController as? NSHostingController<ReminderPopupView>
         )
         XCTAssertTrue(completionController.rootView.isCompletion)
+        let closesAt = try XCTUnwrap(completionController.rootView.completionClosesAt)
+        XCTAssertEqual(closesAt.timeIntervalSinceNow, 6, accuracy: 0.5)
         XCTAssertEqual(
             completionController.rootView.message,
             ActivityGuideCompletionOutcome
@@ -1102,6 +1121,7 @@ final class MenuPanelPresentationTests: XCTestCase {
             panel.contentViewController as? NSHostingController<ReminderPopupView>
         )
         XCTAssertEqual(englishCompletionController.rootView.language, .english)
+        XCTAssertEqual(englishCompletionController.rootView.completionClosesAt, closesAt)
         XCTAssertEqual(
             englishCompletionController.rootView.message,
             ActivityGuideCompletionOutcome
@@ -1195,6 +1215,86 @@ final class MenuPanelPresentationTests: XCTestCase {
         )
         XCTAssertGreaterThan(cancelFrame.width, 0)
         XCTAssertGreaterThan(cancelFrame.height, 0)
+    }
+
+    @MainActor
+    func testCompletionButtonCountdownRoundsUpAndStopsAtZeroInBothLanguages() {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        for language in [AppLanguage.simplifiedChinese, .english] {
+            let view = ReminderPopupView(
+                message: "",
+                language: language,
+                isCompletion: true,
+                completionClosesAt: start.addingTimeInterval(6),
+                onAction: { _ in }
+            )
+            for (elapsed, seconds) in [(0.0, 6), (0.1, 6), (1.0, 5), (5.9, 1), (6.0, 0), (7.0, 0)] {
+                XCTAssertEqual(
+                    view.completionButtonTitle(at: start.addingTimeInterval(elapsed)),
+                    language.text("知道了（\(seconds) 秒）", "Done (\(seconds)s)")
+                )
+            }
+        }
+    }
+
+    @MainActor
+    func testCompletionAutomaticallyClosesAtOriginalDeadlineAfterLanguageChange() async throws {
+        let presenter = ReminderPresenter()
+        defer { presenter.dismiss() }
+        var actions: [ReminderAction] = []
+        presenter.presentGuide(endsAt: Date().addingTimeInterval(60)) { actions.append($0) }
+        presenter.presentGuideCompletion(outcome: .proactiveFollowingSchedule, language: .english)
+        let panel = try XCTUnwrap(presenter.panel)
+        let controller = try XCTUnwrap(
+            panel.contentViewController as? NSHostingController<ReminderPopupView>
+        )
+        let closesAt = try XCTUnwrap(controller.rootView.completionClosesAt)
+        try await Task.sleep(for: .seconds(2))
+        XCTAssertTrue(presenter.panel === panel)
+        presenter.setLanguage(.simplifiedChinese)
+        try await Task.sleep(for: .seconds(max(closesAt.timeIntervalSinceNow, 0) + 0.25))
+
+        XCTAssertNil(presenter.panel)
+        XCTAssertFalse(panel.isVisible)
+        XCTAssertTrue(actions.isEmpty)
+    }
+
+    @MainActor
+    func testDismissedCompletionTimerCannotCloseNewGuide() async throws {
+        let presenter = ReminderPresenter()
+        defer { presenter.dismiss() }
+        presenter.presentGuide(endsAt: Date().addingTimeInterval(60)) { _ in }
+        presenter.presentGuideCompletion(outcome: .proactiveFollowingSchedule, language: .english)
+        let panel = try XCTUnwrap(presenter.panel)
+        let controller = try XCTUnwrap(
+            panel.contentViewController as? NSHostingController<ReminderPopupView>
+        )
+        let closesAt = try XCTUnwrap(controller.rootView.completionClosesAt)
+        controller.rootView.onAction(.dismissed)
+        var actions: [ReminderAction] = []
+        presenter.presentGuide(endsAt: Date().addingTimeInterval(60)) { actions.append($0) }
+        let newPanel = try XCTUnwrap(presenter.panel)
+        try await Task.sleep(for: .seconds(max(closesAt.timeIntervalSinceNow, 0) + 0.25))
+
+        XCTAssertTrue(presenter.panel === newPanel)
+        XCTAssertTrue(newPanel.isVisible)
+        XCTAssertTrue(actions.isEmpty)
+    }
+
+    func testOffHoursActionModePreservesAvailabilityWithoutChangingLayoutKind() {
+        for phase in [ReminderPhase.outsideSchedule, .accumulating, .overdue] {
+            for available in [true, false] {
+                let mode = TodayActionMode.resolve(
+                    phase: phase,
+                    state: .outsideHours,
+                    canRecordManualActivity: available,
+                    canSnooze: false,
+                    snoozedStatusText: ""
+                )
+                XCTAssertEqual(mode, .outsideHours(canRecordManualActivity: available))
+                XCTAssertEqual(mode.layoutKind, .outsideHours)
+            }
+        }
     }
 
     func testSettingsValuePickerOptionsPreserveLegacyNonStepSelection() {
@@ -1438,7 +1538,7 @@ final class MenuPanelPresentationTests: XCTestCase {
                 canSnooze: false,
                 snoozedStatusText: ""
             ),
-            .outsideHours
+            .outsideHours(canRecordManualActivity: false)
         )
         XCTAssertEqual(
             TodayActionMode.resolve(

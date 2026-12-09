@@ -47,7 +47,7 @@ final class NotificationManagerTests: XCTestCase {
             "Start a 1-minute break",
             "Remind me in 5 minutes"
         ])
-        XCTAssertEqual(client.categories.count, 2)
+        XCTAssertEqual(client.categories.count, 4)
         XCTAssertEqual(client.authorizationStatusCallCount, authorizationQueryCount)
     }
 
@@ -207,6 +207,114 @@ final class NotificationManagerTests: XCTestCase {
         XCTAssertFalse(manager.lastErrorMessage?.contains("request") ?? true)
     }
 
+    func testReminderWithoutSnoozeKeepsStartActivity() async throws {
+        let client = NotificationCenterClientStub(status: .authorized)
+        let manager = NotificationManager(client: client, language: .english)
+        var result: Bool?
+        manager.deliverReminder(cycleID: UUID(), body: "Break", soundEnabled: false, allowsSnooze: false) {
+            result = $0
+        }
+        let finished = await waitUntil { result != nil }
+        XCTAssertTrue(finished)
+        XCTAssertEqual(result, true)
+        let request = try XCTUnwrap(client.addedRequests.last)
+        let category = try XCTUnwrap(client.categories.first { $0.identifier == request.content.categoryIdentifier })
+        XCTAssertEqual(category.actions.map(\.identifier), [NotificationManager.startActionIdentifier])
+    }
+
+    func testAutomaticNotificationChecksEligibilityAfterPermissionQuery() async {
+        let client = NotificationCenterClientStub(status: .authorized)
+        let manager = NotificationManager(client: client)
+        let authorized = await waitUntil { manager.authorizationStatus == .authorized }
+        XCTAssertTrue(authorized)
+        client.suspendNextAuthorizationStatusQuery()
+        var canEnqueue = true
+        var result: ReminderNotificationSubmission?
+        manager.deliverReminder(
+            cycleID: UUID(), body: "Break", soundEnabled: false,
+            allowsSnooze: true, delivery: .initial, shouldEnqueue: { canEnqueue }
+        ) { result = $0 }
+        let checkingPermission = await waitUntil { client.hasPendingStatusQuery }
+        XCTAssertTrue(checkingPermission)
+        canEnqueue = false
+        client.completeStatusQuery()
+
+        let deferred = await waitUntil { result == .deferred }
+        XCTAssertTrue(deferred)
+        XCTAssertTrue(client.addedRequests.isEmpty)
+    }
+
+    func testCancelingInitialDeliveryPreservesSnoozedDeliveryIdentifier() async throws {
+        let client = NotificationCenterClientStub(status: .authorized)
+        let manager = NotificationManager(client: client)
+        let cycleID = UUID()
+        manager.deliverReminder(cycleID: cycleID, body: "First", soundEnabled: false) { _ in }
+        manager.deliverReminder(
+            cycleID: cycleID, body: "After snooze", soundEnabled: false,
+            allowsSnooze: false, delivery: .afterSnooze
+        ) { _ in }
+        let delivered = await waitUntil { client.addedRequests.count == 2 }
+        XCTAssertTrue(delivered)
+
+        let first = try XCTUnwrap(client.addedRequests.first { $0.content.body == "First" })
+        let snoozed = try XCTUnwrap(client.addedRequests.first { $0.content.body == "After snooze" })
+        XCTAssertNotEqual(first.identifier, snoozed.identifier)
+        XCTAssertEqual(snoozed.content.userInfo[NotificationManager.cycleIDUserInfoKey] as? String, cycleID.uuidString)
+        manager.cancelReminder(cycleID: cycleID, delivery: .initial)
+        XCTAssertEqual(client.removedDeliveredRequests, [first.identifier])
+        manager.cancelReminder(cycleID: cycleID)
+        XCTAssertEqual(Set(client.removedDeliveredRequests), [first.identifier, snoozed.identifier])
+    }
+
+    func testTestNotificationHasNoReminderActionsOrCycle() async throws {
+        let client = NotificationCenterClientStub(status: .authorized)
+        let manager = NotificationManager(client: client, language: .english)
+        var result: Bool?
+        manager.sendTestNotification(soundEnabled: false) { result = $0 }
+        let finished = await waitUntil { result != nil }
+        XCTAssertTrue(finished)
+        XCTAssertEqual(result, true)
+        let request = try XCTUnwrap(client.addedRequests.last)
+        XCTAssertEqual(request.identifier, "sitright-test-notification")
+        XCTAssertEqual(request.content.subtitle, "Test reminder")
+        XCTAssertTrue(request.content.categoryIdentifier.isEmpty)
+        XCTAssertTrue(request.content.userInfo.isEmpty)
+        XCTAssertNil(request.content.sound)
+    }
+
+    func testTestNotificationSharesInFlightStartupAuthorization() async throws {
+        let client = NotificationCenterClientStub(status: .notDetermined)
+        let manager = NotificationManager(client: client)
+        manager.requestAuthorizationIfNeeded()
+        let started = await waitUntil { client.hasPendingAuthorizationRequest }
+        XCTAssertTrue(started)
+
+        var result: Bool?
+        manager.sendTestNotification(soundEnabled: false) { result = $0 }
+        for _ in 0..<10 { await Task.yield() }
+        XCTAssertEqual(client.authorizationRequestCount, 1)
+        XCTAssertTrue(client.addedRequests.isEmpty)
+        client.completeAuthorizationRequest(granted: true)
+
+        let completed = await waitUntil { result == true }
+        XCTAssertTrue(completed)
+        XCTAssertEqual(manager.authorizationStatus, .authorized)
+        XCTAssertEqual(client.authorizationRequestCount, 1)
+        XCTAssertEqual(client.addedRequests.count, 1)
+    }
+
+    func testDeniedTestNotificationDoesNotReachSystemQueue() async {
+        let client = NotificationCenterClientStub(status: .denied)
+        let manager = NotificationManager(client: client)
+        var result: Bool?
+        manager.sendTestNotification(soundEnabled: true) { result = $0 }
+        let finished = await waitUntil { result != nil }
+        XCTAssertTrue(finished)
+        XCTAssertEqual(result, false)
+        XCTAssertTrue(client.addedRequests.isEmpty)
+        XCTAssertFalse(manager.canDeliverNotifications)
+    }
+
     private func waitUntil(_ predicate: () -> Bool) async -> Bool {
         for _ in 0..<100 {
             if predicate() { return true }
@@ -222,10 +330,12 @@ private final class NotificationCenterClientStub: NotificationCenterClient {
     private(set) var didSetDelegate = false
     private(set) var categories: Set<UNNotificationCategory> = []
     private(set) var authorizationStatusCallCount = 0
+    private(set) var authorizationRequestCount = 0
     private var authorizationContinuation: CheckedContinuation<Bool, Never>?
     private var statusContinuation: CheckedContinuation<UNAuthorizationStatus, Never>?
     private var shouldSuspendNextStatusQuery = false
     private(set) var addedRequests: [UNNotificationRequest] = []
+    private(set) var removedDeliveredRequests: [String] = []
     var requestAuthorizationError: Error?
     var addError: Error?
 
@@ -257,6 +367,7 @@ private final class NotificationCenterClientStub: NotificationCenterClient {
     }
 
     func requestAuthorization(options: UNAuthorizationOptions) async throws -> Bool {
+        authorizationRequestCount += 1
         if let requestAuthorizationError {
             throw requestAuthorizationError
         }
@@ -278,6 +389,10 @@ private final class NotificationCenterClientStub: NotificationCenterClient {
             throw addError
         }
         addedRequests.append(request)
+    }
+
+    func removeDeliveredNotifications(withIdentifiers identifiers: [String]) {
+        removedDeliveredRequests.append(contentsOf: identifiers)
     }
 
     func suspendNextAuthorizationStatusQuery() {

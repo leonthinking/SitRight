@@ -160,20 +160,27 @@ struct TodayPanelView: View {
             .buttonStyle(.borderedProminent)
             .controlSize(.regular)
 
-        case .outsideHours:
-            Button {
-                onOpenSettings(.schedule)
-            } label: {
-                Label(
-                    progressPresentation.language.text(
-                        "调整提醒时段…",
-                        "Adjust Reminder Schedule…"
-                    ),
-                    systemImage: "calendar"
+        case .outsideHours(let canRecordManualActivity):
+            VStack(spacing: 8) {
+                proactiveActivityButton(
+                    canRecordManualActivity: canRecordManualActivity,
+                    fillsWidth: true
                 )
-                    .frame(maxWidth: .infinity)
+
+                Button {
+                    onOpenSettings(.schedule)
+                } label: {
+                    Label(
+                        progressPresentation.language.text(
+                            "调整提醒时段…",
+                            "Adjust Reminder Schedule…"
+                        ),
+                        systemImage: "calendar"
+                    )
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
             }
-            .buttonStyle(.bordered)
             .controlSize(.regular)
 
         case .disabled:
@@ -195,7 +202,7 @@ struct TodayPanelView: View {
     private func runningActions(canRecordManualActivity: Bool) -> some View {
         if dynamicTypeSize.isAccessibilitySize {
             VStack(spacing: 8) {
-                runningPrimaryButton(
+                proactiveActivityButton(
                     canRecordManualActivity: canRecordManualActivity,
                     fillsWidth: true
                 )
@@ -205,7 +212,7 @@ struct TodayPanelView: View {
         } else {
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 8) {
-                    runningPrimaryButton(
+                    proactiveActivityButton(
                         canRecordManualActivity: canRecordManualActivity,
                         fillsWidth: true
                     )
@@ -214,7 +221,7 @@ struct TodayPanelView: View {
                 }
 
                 VStack(spacing: 8) {
-                    runningPrimaryButton(
+                    proactiveActivityButton(
                         canRecordManualActivity: canRecordManualActivity,
                         fillsWidth: true
                     )
@@ -227,7 +234,7 @@ struct TodayPanelView: View {
         }
     }
 
-    private func runningPrimaryButton(
+    private func proactiveActivityButton(
         canRecordManualActivity: Bool,
         fillsWidth: Bool
     ) -> some View {
@@ -346,8 +353,8 @@ struct TodayPanelView: View {
                 "Snooze this reminder for 5 minutes"
             )
             : progressPresentation.language.text(
-                "本次提醒不能再次延后",
-                "This reminder cannot be snoozed again"
+                "本轮已延后过，或剩余提醒时段不足",
+                "Already snoozed, or not enough time remains in your schedule"
             ))
         .frame(maxWidth: .infinity)
     }

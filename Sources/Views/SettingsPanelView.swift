@@ -337,7 +337,71 @@ enum SettingsValuePresentation {
     }
 }
 
+enum TestNotificationStatus: Equatable {
+    case idle, sending, sent, failed
+}
+
+struct TestNotificationControl: View {
+    @EnvironmentObject private var settingsStore: SettingsStore
+    @EnvironmentObject private var notificationManager: NotificationManager
+    @Binding var status: TestNotificationStatus
+    var showsSettingsShortcut = true
+
+    private var language: AppLanguage { settingsStore.settings.language }
+
+    private var feedback: String? {
+        switch status {
+        case .idle, .sending:
+            return nil
+        case .sent:
+            return language.text(
+                "已交给 macOS。没看到横幅？请检查通知中心和专注模式。",
+                "Sent to macOS. If no banner appears, check Notification Center and Focus."
+            )
+        case .failed:
+            if notificationManager.authorizationStatus == .denied {
+                return language.text(
+                    "系统通知权限已关闭。打开通知设置后重试。",
+                    "Notifications are off. Enable them in System Settings and try again."
+                )
+            }
+            return language.text("试发失败，请稍后重试。", "The test reminder could not be sent. Try again shortly.")
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Button(language.text("试发提醒", "Send test reminder")) {
+                    status = .sending
+                    notificationManager.sendTestNotification(soundEnabled: settingsStore.settings.soundEnabled) {
+                        status = $0 ? .sent : .failed
+                    }
+                }
+                .disabled(status == .sending)
+                Spacer()
+                if showsSettingsShortcut && notificationManager.authorizationStatus == .denied {
+                    Button(language.text("打开通知设置…", "Open Notification Settings…")) {
+                        if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") {
+                            NSWorkspace.shared.open(url)
+                        }
+                    }
+                    .buttonStyle(.link)
+                }
+            }
+            if let feedback {
+                Text(feedback)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}
+
 struct SettingsPanelView: View {
+    @State private var testNotificationStatus = TestNotificationStatus.idle
+
     @Environment(\.settingsWindowActivationController)
     private var settingsWindowActivationController
     @EnvironmentObject private var settingsStore: SettingsStore
@@ -553,8 +617,8 @@ struct SettingsPanelView: View {
 
                 Section(language.text("隐私", "Privacy")) {
                     Text(language.text(
-                        "SitRight 不检测坐姿、真实运动或键鼠活动。活动记录只来自你主动完成的 60 秒引导。",
-                        "SitRight does not monitor posture, physical movement, or keyboard and mouse activity. Activity is recorded only when you complete a 60-second guided break."
+                        "活动记录只来自你完成的 60 秒引导。提醒到点后，SitRight 仅读取系统提供的距上次输入的时长，不读取输入内容，也不保存操作记录。",
+                        "Activity is recorded when you complete a 60-second guided break. When a reminder is due, SitRight checks how long since the last input. It does not read what you type or store your input activity."
                     ))
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -605,6 +669,7 @@ struct SettingsPanelView: View {
             if settingsStore.settings.notificationsEnabled {
                 Section(language.text("系统权限", "System permissions")) {
                     notificationStatus
+                    TestNotificationControl(status: $testNotificationStatus, showsSettingsShortcut: false)
                 }
             }
         }
@@ -957,6 +1022,7 @@ struct SettingsPanelView: View {
     }
 
     private var notificationStatusImage: String {
+        if notificationManager.lastErrorMessage != nil { return "exclamationmark.triangle.fill" }
         switch notificationManager.authorizationStatus {
         case .authorized, .provisional, .ephemeral:
             return "checkmark.circle.fill"
@@ -970,6 +1036,7 @@ struct SettingsPanelView: View {
     }
 
     private var notificationStatusColor: Color {
+        if notificationManager.lastErrorMessage != nil { return .orange }
         switch notificationManager.authorizationStatus {
         case .authorized, .provisional, .ephemeral:
             return .green

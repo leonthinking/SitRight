@@ -19,7 +19,7 @@ enum TodayActionMode: Equatable {
     case guiding
     case delivering
     case paused
-    case outsideHours
+    case outsideHours(canRecordManualActivity: Bool)
     case disabled
 
     var layoutKind: TodayActionLayoutKind {
@@ -48,7 +48,8 @@ enum TodayActionMode: Equatable {
         state: ReminderRunState,
         canRecordManualActivity: Bool,
         canSnooze: Bool,
-        snoozedStatusText: String
+        snoozedStatusText: String,
+        canStartWaitingSnoozedBreak: Bool = false
     ) -> TodayActionMode {
         switch state {
         case .disabled:
@@ -56,12 +57,14 @@ enum TodayActionMode: Equatable {
         case .paused:
             return .paused
         case .outsideHours:
-            return .outsideHours
+            return .outsideHours(canRecordManualActivity: canRecordManualActivity)
         case .running, .due:
             break
         }
 
         switch phase {
+        case .waitingForIdle where canStartWaitingSnoozedBreak:
+            return .awaitingResponse(canSnooze: false)
         case .awaitingResponse:
             return .awaitingResponse(canSnooze: canSnooze)
         case .snoozed:
@@ -73,10 +76,10 @@ enum TodayActionMode: Equatable {
         case .paused:
             return .paused
         case .outsideSchedule:
-            return .outsideHours
+            return .outsideHours(canRecordManualActivity: canRecordManualActivity)
         case .disabled:
             return .disabled
-        case .accumulating, .overdue:
+        case .accumulating, .overdue, .waitingForIdle, .menuBarOnly:
             return .running(canRecordManualActivity: canRecordManualActivity)
         }
     }
@@ -106,7 +109,7 @@ enum TimerRingPresentationText {
             return language.text("已延后", "Snoozed")
         case .delivering:
             return language.text("正在准备提醒", "Preparing reminder")
-        case .awaitingResponse, .guiding, .overdue:
+        case .awaitingResponse, .guiding, .overdue, .waitingForIdle, .menuBarOnly:
             return language.text("活动提醒", "Activity reminder")
         case .paused:
             return language.text("提醒状态", "Reminder status")
@@ -121,9 +124,15 @@ enum TimerRingPresentationText {
         phase: ReminderPhase,
         nextReminderAt: Date?,
         isProactiveGuide: Bool = false,
-        language: AppLanguage = .simplifiedChinese
+        language: AppLanguage = .simplifiedChinese,
+        referenceDate: Date? = nil
     ) -> String {
-        let timeText = nextReminderAt.map(language.formattedTime)
+        let timeText = nextReminderAt.map { date in
+            guard let referenceDate, !Calendar.current.isDate(referenceDate, inSameDayAs: date) else {
+                return language.formattedTime(date)
+            }
+            return date.formatted(.dateTime.month().day().hour().minute().locale(language.locale))
+        }
 
         switch phase {
         case .accumulating:
@@ -132,6 +141,10 @@ enum TimerRingPresentationText {
             } ?? language.text("还没有安排下一次提醒", "No reminder scheduled")
         case .delivering:
             return language.text("正在准备本次提醒", "Preparing reminder")
+        case .waitingForIdle:
+            return language.text("停止操作 5 秒后提醒", "Alerts after 5 seconds without input")
+        case .menuBarOnly:
+            return language.text("本轮仅在菜单栏提示", "Menu bar only for this break")
         case .awaitingResponse:
             return timeText.map {
                 language.text("请在 \($0) 前开始", "Start before \($0)")
@@ -189,7 +202,8 @@ struct MenuPanelPresentation: Equatable {
             phase: engine.phase,
             nextReminderAt: engine.nextReminderAt,
             isProactiveGuide: engine.isProactiveGuide,
-            language: engine.appLanguage
+            language: engine.appLanguage,
+            referenceDate: engine.now
         )
         progressFraction = engine.progressFraction
         state = engine.state
@@ -200,7 +214,8 @@ struct MenuPanelPresentation: Equatable {
             state: engine.state,
             canRecordManualActivity: engine.canRecordManualActivity,
             canSnooze: engine.canSnooze,
-            snoozedStatusText: engine.countdownText
+            snoozedStatusText: engine.countdownText,
+            canStartWaitingSnoozedBreak: engine.canStartWaitingSnoozedBreak
         )
     }
 }
@@ -262,8 +277,10 @@ struct MenuPanelView: View {
     private var settingsWindowActivationController
     @EnvironmentObject private var settingsStore: SettingsStore
     @EnvironmentObject private var statsStore: StatsStore
+    @EnvironmentObject private var notificationManager: NotificationManager
     @EnvironmentObject private var updateController: UpdateController
     @ObservedObject private var refreshController: MenuPanelRefreshController
+    @State private var testNotificationStatus = TestNotificationStatus.idle
 
     @AppStorage(SettingsSelection.defaultsKey)
     private var selectedSettingsPane: SettingsPane = .general
@@ -271,15 +288,18 @@ struct MenuPanelView: View {
     private var requestedSettingsSectionRawValue = ""
 
     private let engine: ReminderEngine
+    private let onRequestResize: () -> Void
     private let onRequestClose: () -> Void
 
     init(
         engine: ReminderEngine,
         refreshController: MenuPanelRefreshController,
+        onRequestResize: @escaping () -> Void = {},
         onRequestClose: @escaping () -> Void = {}
     ) {
         self.engine = engine
         self.refreshController = refreshController
+        self.onRequestResize = onRequestResize
         self.onRequestClose = onRequestClose
     }
 
@@ -313,6 +333,9 @@ struct MenuPanelView: View {
         }
         .frame(width: 370)
         .environment(\.locale, language.locale)
+        .onChange(of: testNotificationStatus) { onRequestResize() }
+        .onChange(of: settingsStore.settings.notificationsEnabled) { onRequestResize() }
+        .onChange(of: notificationManager.authorizationStatus == .denied) { onRequestResize() }
         .onExitCommand {
             onRequestClose()
         }
@@ -351,6 +374,9 @@ struct MenuPanelView: View {
 
             Divider()
 
+            if settingsStore.settings.notificationsEnabled {
+                TestNotificationControl(status: $testNotificationStatus)
+            }
             footer
         }
         .padding(16)

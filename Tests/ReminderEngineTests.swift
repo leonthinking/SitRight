@@ -22,6 +22,258 @@ final class ReminderEngineTests: XCTestCase {
         )
     }
 
+    func testAutomaticReminderWaitsForFiveSecondsOfIdleBeforeStartingResponseWindow() throws {
+        let harness = makeHarness { $0.notificationsEnabled = true }
+        defer { harness.cleanup() }
+        harness.clock.inputIdleDuration = 0
+        try harness.triggerReminder()
+
+        XCTAssertEqual(harness.engine.phase, .waitingForIdle)
+        XCTAssertEqual(harness.engine.state, .due)
+        XCTAssertNil(harness.engine.nextReminderAt)
+        XCTAssertTrue(harness.engine.canRecordManualActivity)
+        XCTAssertEqual(harness.statsStore.today.reminderOpportunityCount, 0)
+        XCTAssertEqual(harness.notificationManager.deliveredCount, 0)
+        XCTAssertEqual(harness.presenter.presentedCount, 0)
+
+        harness.clock.inputIdleDuration = 4.99
+        harness.advance(by: 4)
+        XCTAssertEqual(harness.engine.phase, .waitingForIdle)
+        harness.clock.inputIdleDuration = 5
+        harness.advance(by: 1)
+
+        XCTAssertEqual(harness.engine.phase, .awaitingResponse)
+        XCTAssertEqual(
+            harness.engine.nextReminderAt,
+            harness.clock.now.addingTimeInterval(ReminderTiming.responseWindow)
+        )
+        XCTAssertEqual(harness.statsStore.today.reminderOpportunityCount, 1)
+        harness.advance(by: 1)
+        XCTAssertEqual(harness.notificationManager.deliveredCount, 1)
+        XCTAssertEqual(harness.presenter.presentedCount, 1)
+    }
+
+    func testAutomaticReminderStaysInMenuBarAtSixtySecondBoundary() throws {
+        let harness = makeHarness { $0.notificationsEnabled = true }
+        defer { harness.cleanup() }
+        harness.clock.inputIdleDuration = 0
+        try harness.triggerReminder()
+        harness.advance(by: 59)
+        XCTAssertEqual(harness.engine.phase, .waitingForIdle)
+        harness.clock.inputIdleDuration = 5
+        harness.advance(by: 1)
+
+        XCTAssertEqual(harness.engine.phase, .menuBarOnly)
+        XCTAssertEqual(harness.engine.state, .due)
+        XCTAssertTrue(harness.engine.canRecordManualActivity)
+        harness.advance(by: 30)
+        XCTAssertEqual(harness.engine.phase, .menuBarOnly)
+        XCTAssertEqual(harness.statsStore.today.reminderOpportunityCount, 0)
+        XCTAssertEqual(harness.notificationManager.deliveredCount, 0)
+        XCTAssertEqual(harness.presenter.presentedCount, 0)
+
+        let next = try XCTUnwrap(harness.engine.nextReminderAt)
+        harness.move(to: next)
+        XCTAssertEqual(harness.engine.phase, .awaitingResponse)
+        XCTAssertEqual(harness.statsStore.today.reminderOpportunityCount, 1)
+    }
+
+    func testSnoozedReminderWaitsAndCanBeStartedFromTheMenuDuringWait() throws {
+        let harness = makeHarness { $0.notificationsEnabled = true }
+        defer { harness.cleanup() }
+        try harness.triggerReminder()
+        let cycleID = try XCTUnwrap(harness.engine.activeReminderCycle?.id)
+        harness.engine.snooze()
+        harness.clock.inputIdleDuration = 0
+        harness.advance(by: ReminderTiming.snoozeDuration)
+
+        XCTAssertEqual(harness.engine.phase, .waitingForIdle)
+        XCTAssertEqual(harness.notificationManager.deliveredCount, 1)
+        XCTAssertTrue(harness.engine.canStartWaitingSnoozedBreak)
+        XCTAssertNil(harness.engine.nextReminderAt)
+
+        harness.engine.startActivity()
+        XCTAssertEqual(harness.engine.phase, .guiding)
+        harness.advance(by: ReminderTiming.guidedActivityDuration)
+        XCTAssertEqual(harness.statsStore.today.reminderCompletedCount, 1)
+        XCTAssertEqual(harness.statsStore.today.reminderOpportunityCount, 1)
+        XCTAssertEqual(harness.notificationManager.deliveredCount, 1)
+        XCTAssertEqual(harness.notificationManager.cancelledCycleIDs.last, cycleID)
+    }
+
+    func testSnoozedReminderTimesOutWhenIdleCannotBeRead() throws {
+        let harness = makeHarness {
+            $0.popupEnabled = false
+            $0.notificationsEnabled = true
+        }
+        defer { harness.cleanup() }
+        try harness.triggerReminder()
+        harness.engine.snooze()
+        harness.clock.inputIdleDuration = nil
+        harness.advance(by: ReminderTiming.snoozeDuration + 60)
+
+        XCTAssertEqual(harness.engine.phase, .menuBarOnly)
+        XCTAssertNil(harness.engine.activeReminderCycle)
+        XCTAssertEqual(harness.statsStore.today.reminderOpportunityCount, 1)
+        XCTAssertEqual(harness.notificationManager.deliveredCount, 1)
+    }
+
+    func testPausedWhileWaitingForIdleDoesNotDeliverTheOldReminder() throws {
+        let harness = makeHarness { $0.notificationsEnabled = true }
+        defer { harness.cleanup() }
+        harness.clock.inputIdleDuration = 0
+        try harness.triggerReminder()
+        harness.advance(by: 20)
+        harness.engine.pause()
+        harness.clock.inputIdleDuration = 5
+        harness.advance(by: 45)
+
+        XCTAssertEqual(harness.engine.phase, .paused)
+        XCTAssertEqual(harness.notificationManager.deliveredCount, 0)
+        XCTAssertEqual(harness.presenter.presentedCount, 0)
+
+        harness.engine.resume()
+        harness.advance(by: 60)
+        XCTAssertEqual(harness.engine.phase, .accumulating)
+        XCTAssertEqual(harness.statsStore.today.reminderOpportunityCount, 0)
+    }
+
+    func testAutomaticNotificationDefersIfTypingResumesDuringPermissionCheck() throws {
+        let harness = makeHarness {
+            $0.popupEnabled = false
+            $0.notificationsEnabled = true
+        }
+        defer { harness.cleanup() }
+        harness.notificationManager.defersEnqueue = true
+        try harness.triggerReminder()
+        harness.clock.inputIdleDuration = 0
+        harness.advance(by: 20)
+        harness.notificationManager.finishDeferredEnqueue()
+
+        XCTAssertEqual(harness.engine.phase, .waitingForIdle)
+        XCTAssertEqual(harness.statsStore.today.reminderOpportunityCount, 0)
+        XCTAssertEqual(harness.notificationManager.deliveredCount, 0)
+
+        harness.notificationManager.defersEnqueue = false
+        harness.clock.inputIdleDuration = 5
+        harness.advance(by: 5)
+        XCTAssertEqual(harness.engine.phase, .awaitingResponse)
+        XCTAssertEqual(harness.notificationManager.deliveredCount, 1)
+    }
+
+    func testAutomaticNotificationDoesNotEnqueueAfterWaitDeadline() throws {
+        let harness = makeHarness {
+            $0.popupEnabled = false
+            $0.notificationsEnabled = true
+        }
+        defer { harness.cleanup() }
+        harness.clock.inputIdleDuration = 0
+        try harness.triggerReminder()
+        harness.clock.inputIdleDuration = 5
+        harness.notificationManager.defersEnqueue = true
+        harness.advance(by: 59)
+        XCTAssertEqual(harness.engine.phase, .waitingForIdle)
+        harness.advance(by: 1)
+        harness.notificationManager.finishDeferredEnqueue()
+
+        XCTAssertEqual(harness.engine.phase, .menuBarOnly)
+        XCTAssertEqual(harness.notificationManager.deliveredCount, 0)
+        XCTAssertEqual(harness.statsStore.today.reminderOpportunityCount, 0)
+    }
+
+    func testManualBreakDuringPermissionCheckCancelsThePendingNotification() throws {
+        let harness = makeHarness {
+            $0.popupEnabled = false
+            $0.notificationsEnabled = true
+        }
+        defer { harness.cleanup() }
+        harness.notificationManager.defersEnqueue = true
+        try harness.triggerReminder()
+
+        XCTAssertTrue(harness.engine.canRecordManualActivity)
+        harness.engine.recordManualActivity()
+        harness.notificationManager.finishDeferredEnqueue()
+
+        XCTAssertEqual(harness.engine.phase, .guiding)
+        XCTAssertEqual(harness.notificationManager.deliveredCount, 0)
+        XCTAssertEqual(harness.statsStore.today.reminderOpportunityCount, 0)
+    }
+
+    func testInitialPopupCompanionCannotEnqueueDuringSnoozedResponse() throws {
+        let harness = makeHarness { $0.notificationsEnabled = true }
+        defer { harness.cleanup() }
+        harness.notificationManager.defersEnqueue = true
+        try harness.triggerReminder()
+        harness.engine.snooze()
+        harness.advance(by: ReminderTiming.snoozeDuration)
+        XCTAssertEqual(harness.presenter.presentedCount, 2)
+
+        harness.notificationManager.finishDeferredEnqueue()
+        XCTAssertEqual(harness.notificationManager.deliveredCount, 0)
+        harness.notificationManager.finishDeferredEnqueue()
+        XCTAssertEqual(harness.notificationManager.deliveredCount, 1)
+        XCTAssertEqual(harness.statsStore.today.reminderOpportunityCount, 1)
+    }
+
+    func testRestartKeepsTheWaitDeadlineAndMenuBarOnlyRound() throws {
+        let defaults = makeDefaults()
+        let directory = temporaryDirectory()
+        let first = makeHarness(storageDirectory: directory, defaults: defaults)
+        defer { first.cleanup() }
+        first.clock.inputIdleDuration = 0
+        try first.triggerReminder()
+        first.advance(by: 50)
+
+        let restarted = makeHarness(storageDirectory: directory, defaults: defaults, date: first.clock.now)
+        restarted.start()
+        XCTAssertEqual(restarted.engine.phase, .waitingForIdle)
+        restarted.advance(by: 10)
+        XCTAssertEqual(restarted.engine.phase, .menuBarOnly)
+        XCTAssertEqual(restarted.presenter.presentedCount, 0)
+
+        let restartedAgain = makeHarness(
+            storageDirectory: directory, defaults: defaults, date: restarted.clock.now.addingTimeInterval(1)
+        )
+        restartedAgain.start()
+        XCTAssertEqual(restartedAgain.engine.phase, .menuBarOnly)
+        XCTAssertEqual(restartedAgain.statsStore.today.reminderOpportunityCount, 0)
+    }
+
+    func testPendingIdleWaitFromBeforeLunchIsDiscardedOnRestart() throws {
+        let defaults = makeDefaults()
+        let directory = temporaryDirectory()
+        let configure: (inout AppSettings) -> Void = {
+            $0.intervalMinutes = 50
+            $0.workStartMinutes = 9 * 60
+            $0.workEndMinutes = 18 * 60
+            $0.lunchPauseEnabled = true
+            $0.lunchStartMinutes = 12 * 60
+            $0.lunchEndMinutes = 13 * 60 + 30
+        }
+        let morning = makeHarness(
+            storageDirectory: directory,
+            defaults: defaults,
+            date: try makeLocalDate(hour: 10, minute: 50),
+            configure: configure
+        )
+        defer { morning.cleanup() }
+        morning.clock.inputIdleDuration = 0
+        try morning.triggerReminder()
+        XCTAssertEqual(morning.engine.phase, .waitingForIdle)
+
+        let afternoon = makeHarness(
+            storageDirectory: directory,
+            defaults: defaults,
+            date: try makeLocalDate(hour: 13, minute: 30),
+            configure: configure
+        )
+        afternoon.start()
+        afternoon.advance(by: 1)
+        XCTAssertEqual(afternoon.engine.phase, .accumulating)
+        XCTAssertEqual(afternoon.engine.nextReminderAt, try makeLocalDate(hour: 14, minute: 20))
+        XCTAssertEqual(afternoon.presenter.presentedCount, 0)
+    }
+
     func testPromptedActivityCountsOnlyAfterFullSixtySecondGuide() throws {
         let harness = makeHarness()
         defer { harness.cleanup() }
@@ -115,6 +367,127 @@ final class ReminderEngineTests: XCTestCase {
         XCTAssertEqual(snapshot.nextReminderAt, originalReminderAt)
         XCTAssertEqual(snapshot.accumulatedEligibleSeconds, 6 * 60)
         XCTAssertEqual(snapshot.qualifiedProactiveCount, 1)
+    }
+
+    func testOffHoursManualActivityRequiresFullGuideAndPreservesSchedule() throws {
+        let dates = try [
+            makeLocalDate(hour: 8, minute: 30),
+            makeLocalDate(hour: 12, minute: 30),
+            makeLocalDate(hour: 18, minute: 30),
+            makeLocalDate(day: 4, hour: 10, minute: 0)
+        ]
+        for date in dates {
+            let harness = makeHarness(date: date) { settings in
+                settings.intervalMinutes = 45
+                settings.workdaysOnly = true
+                settings.workStartMinutes = 9 * 60
+                settings.workEndMinutes = 18 * 60
+                settings.lunchPauseEnabled = true
+                settings.lunchStartMinutes = 12 * 60
+                settings.lunchEndMinutes = 13 * 60
+            }
+            defer { harness.cleanup() }
+            harness.start()
+            let nextReminder = try XCTUnwrap(harness.engine.nextReminderAt)
+            XCTAssertEqual(harness.engine.state, .outsideHours)
+            XCTAssertTrue(harness.engine.canRecordManualActivity)
+            XCTAssertEqual(
+                MenuPanelPresentation(engine: harness.engine).actionMode,
+                .outsideHours(canRecordManualActivity: true)
+            )
+
+            harness.engine.recordManualActivity()
+            harness.engine.recordManualActivity()
+            XCTAssertEqual(harness.presenter.presentedCount, 1)
+            XCTAssertEqual(harness.engine.phase, .guiding)
+            XCTAssertFalse(harness.engine.canRecordManualActivity)
+            XCTAssertEqual(MenuPanelPresentation(engine: harness.engine).actionMode, .guiding)
+            harness.advance(by: 59)
+            XCTAssertEqual(harness.statsStore.today.dailyGoalActivityCount, 0)
+            harness.advance(by: 1)
+
+            XCTAssertEqual(harness.statsStore.today.qualifiedProactiveCount, 1)
+            XCTAssertEqual(harness.statsStore.today.dailyGoalActivityCount, 1)
+            XCTAssertEqual(harness.statsStore.today.reminderOpportunityCount, 0)
+            XCTAssertEqual(harness.statsStore.today.reminderCompletedCount, 0)
+            XCTAssertEqual(harness.engine.accumulatedEligibleSeconds, 0)
+            XCTAssertEqual(harness.engine.state, .outsideHours)
+            XCTAssertEqual(harness.engine.nextReminderAt, nextReminder)
+            XCTAssertTrue(harness.engine.canRecordManualActivity)
+            XCTAssertEqual(
+                harness.presenter.completionMessages,
+                [ActivityGuideCompletionOutcome.proactiveFollowingSchedule
+                    .celebrationText(language: .systemDefault)]
+            )
+            let snapshot = WidgetSnapshotStore.load(storageDirectory: harness.storageDirectory)
+            XCTAssertEqual(snapshot.qualifiedProactiveCount, 1)
+            XCTAssertEqual(snapshot.nextReminderAt, nextReminder)
+            harness.advance(by: 1)
+            XCTAssertEqual(harness.statsStore.today.qualifiedProactiveCount, 1)
+        }
+    }
+
+    func testCancellingOffHoursActivityDoesNotScoreOrChangeNextReminder() throws {
+        let harness = makeHarness(date: try makeLocalDate(hour: 19, minute: 0)) {
+            $0.workStartMinutes = 9 * 60
+            $0.workEndMinutes = 18 * 60
+        }
+        defer { harness.cleanup() }
+        harness.start()
+        let nextReminder = harness.engine.nextReminderAt
+        harness.engine.recordManualActivity()
+        harness.advance(by: 20)
+        harness.presenter.send(.dismissed)
+        harness.advance(by: 60)
+
+        XCTAssertEqual(harness.engine.state, .outsideHours)
+        XCTAssertTrue(harness.engine.canRecordManualActivity)
+        XCTAssertEqual(harness.statsStore.today.dailyGoalActivityCount, 0)
+        XCTAssertEqual(harness.engine.nextReminderAt, nextReminder)
+        XCTAssertTrue(harness.presenter.completionMessages.isEmpty)
+    }
+
+    func testOffHoursGuideCrossingWorkStartOnlyAdvancesEligibleCadence() throws {
+        let start = try makeLocalDate(hour: 8, minute: 59).addingTimeInterval(30)
+        let harness = makeHarness(date: start) {
+            $0.intervalMinutes = 45
+            $0.workStartMinutes = 9 * 60
+            $0.workEndMinutes = 18 * 60
+        }
+        defer { harness.cleanup() }
+        harness.start()
+        let nextReminder = harness.engine.nextReminderAt
+        harness.engine.recordManualActivity()
+        harness.advance(by: 30)
+        harness.advance(by: 30)
+
+        XCTAssertEqual(harness.engine.state, .running)
+        XCTAssertEqual(harness.engine.accumulatedEligibleSeconds, 30)
+        XCTAssertEqual(harness.engine.nextReminderAt, nextReminder)
+        XCTAssertEqual(harness.statsStore.today.qualifiedProactiveCount, 1)
+        XCTAssertEqual(harness.statsStore.today.reminderOpportunityCount, 0)
+    }
+
+    func testOffHoursActivityStillRespectsExplicitPauseAndDisable() throws {
+        let harness = makeHarness(date: try makeLocalDate(hour: 19, minute: 0)) {
+            $0.workStartMinutes = 9 * 60
+            $0.workEndMinutes = 18 * 60
+        }
+        defer { harness.cleanup() }
+        harness.start()
+        harness.engine.pause()
+        XCTAssertFalse(harness.engine.canRecordManualActivity)
+        harness.engine.recordManualActivity()
+        XCTAssertEqual(harness.engine.state, .paused(until: nil))
+        XCTAssertEqual(harness.presenter.presentedCount, 0)
+
+        harness.engine.resume()
+        XCTAssertTrue(harness.engine.canRecordManualActivity)
+        harness.settingsStore.update { $0.remindersEnabled = false }
+        XCTAssertFalse(harness.engine.canRecordManualActivity)
+        harness.engine.recordManualActivity()
+        XCTAssertEqual(harness.engine.state, .disabled)
+        XCTAssertEqual(harness.presenter.presentedCount, 0)
     }
 
     func testProactiveGuideDoesNotRewriteWidgetSnapshotEveryTick() throws {
@@ -441,6 +814,241 @@ final class ReminderEngineTests: XCTestCase {
         XCTAssertEqual(harness.statsStore.today.reminderOpportunityCount, 0)
     }
 
+    func testNotificationPermissionRecoveryDeliversOnceWithoutRestart() throws {
+        let notifier = StubNotificationManager(results: [false, true])
+        notifier.canDeliverNotifications = false
+        let harness = makeHarness(notificationManager: notifier) {
+            $0.popupEnabled = false
+            $0.notificationsEnabled = true
+        }
+        defer { harness.cleanup() }
+        try harness.triggerReminder()
+        for _ in 0..<20 { harness.advance(by: 1) }
+        XCTAssertEqual(notifier.deliveredCount, 1)
+        XCTAssertEqual(notifier.permissionRefreshCount, 1)
+        XCTAssertEqual(harness.statsStore.today.reminderOpportunityCount, 0)
+
+        notifier.canDeliverNotifications = true
+        harness.advance(by: 1)
+        XCTAssertEqual(harness.engine.phase, .awaitingResponse)
+        XCTAssertEqual(notifier.deliveredCount, 2)
+        XCTAssertEqual(harness.statsStore.today.reminderOpportunityCount, 1)
+        harness.advance(by: 10)
+        XCTAssertEqual(notifier.deliveredCount, 2)
+    }
+
+    func testTransientNotificationFailureRetriesAtMostOncePerMinute() throws {
+        let notifier = StubNotificationManager(results: [false, false, true])
+        let harness = makeHarness(notificationManager: notifier) {
+            $0.popupEnabled = false
+            $0.notificationsEnabled = true
+        }
+        defer { harness.cleanup() }
+        try harness.triggerReminder()
+        harness.advance(by: 59)
+        XCTAssertEqual(notifier.deliveredCount, 1)
+        harness.advance(by: 1)
+        XCTAssertEqual(notifier.deliveredCount, 2)
+        XCTAssertEqual(harness.statsStore.today.reminderOpportunityCount, 0)
+        harness.advance(by: 60)
+        XCTAssertEqual(notifier.deliveredCount, 3)
+        XCTAssertEqual(harness.statsStore.today.reminderOpportunityCount, 1)
+    }
+
+    func testNotificationAcceptedAfterPausingIsRemovedWithoutRecordingOpportunity() throws {
+        let notifier = StubNotificationManager()
+        notifier.defersDelivery = true
+        let harness = makeHarness(notificationManager: notifier) {
+            $0.popupEnabled = false
+            $0.notificationsEnabled = true
+        }
+        defer { harness.cleanup() }
+        try harness.triggerReminder()
+        harness.advance(by: 2)
+        XCTAssertEqual(harness.engine.phase, .delivering)
+        XCTAssertEqual(notifier.deliveredCount, 1)
+
+        harness.engine.pause()
+        let cycleID = try XCTUnwrap(notifier.finishDeferredDelivery())
+
+        XCTAssertEqual(notifier.cancelledCycleIDs, [cycleID])
+        XCTAssertEqual(harness.engine.phase, .paused)
+        XCTAssertEqual(harness.statsStore.today.reminderOpportunityCount, 0)
+    }
+
+    func testNotificationAcceptedAfterTurningOffChannelIsRemovedWithoutRecordingOpportunity() throws {
+        let notifier = StubNotificationManager()
+        notifier.defersDelivery = true
+        let harness = makeHarness(notificationManager: notifier) {
+            $0.popupEnabled = false
+            $0.notificationsEnabled = true
+        }
+        defer { harness.cleanup() }
+        try harness.triggerReminder()
+        harness.settingsStore.update { $0.notificationsEnabled = false }
+        let cycleID = try XCTUnwrap(notifier.finishDeferredDelivery())
+
+        XCTAssertEqual(notifier.cancelledCycleIDs, [cycleID])
+        XCTAssertNil(harness.engine.activeReminderCycle)
+        XCTAssertEqual(harness.statsStore.today.reminderOpportunityCount, 0)
+    }
+
+    func testDualChannelNotificationAcceptedAfterPausingIsRemoved() throws {
+        let notifier = StubNotificationManager()
+        notifier.defersDelivery = true
+        let harness = makeHarness(notificationManager: notifier) {
+            $0.popupEnabled = true
+            $0.notificationsEnabled = true
+        }
+        defer { harness.cleanup() }
+        try harness.triggerReminder()
+        let cycleID = try XCTUnwrap(harness.engine.activeReminderCycle?.id)
+        XCTAssertEqual(harness.presenter.presentedCount, 1)
+
+        harness.engine.pause()
+        XCTAssertEqual(notifier.finishDeferredDelivery(), cycleID)
+
+        XCTAssertEqual(notifier.cancelledDeliveryKinds, [.initial])
+        XCTAssertEqual(harness.statsStore.today.reminderOpportunityCount, 1)
+    }
+
+    func testDualChannelNotificationAcceptedAfterResponseDeadlineIsRemovedBeforeNextTick() throws {
+        let notifier = StubNotificationManager()
+        notifier.defersDelivery = true
+        let harness = makeHarness(notificationManager: notifier) {
+            $0.popupEnabled = true
+            $0.notificationsEnabled = true
+        }
+        defer { harness.cleanup() }
+        try harness.triggerReminder()
+        let cycle = try XCTUnwrap(harness.engine.activeReminderCycle)
+        harness.clock.now = try XCTUnwrap(cycle.responseDeadline).addingTimeInterval(1)
+
+        XCTAssertEqual(notifier.finishDeferredDelivery(), cycle.id)
+
+        XCTAssertEqual(notifier.cancelledDeliveryKinds, [.initial])
+        XCTAssertEqual(harness.statsStore.today.reminderOpportunityCount, 1)
+    }
+
+    func testFailedSnoozedNotificationEndsTheSameOpportunityWithoutResponseWindow() throws {
+        let notifier = StubNotificationManager(results: [true, false])
+        let harness = makeHarness(notificationManager: notifier) {
+            $0.popupEnabled = false
+            $0.notificationsEnabled = true
+        }
+        defer { harness.cleanup() }
+        try harness.triggerReminder()
+        harness.engine.snooze()
+        XCTAssertEqual(harness.engine.phase, .snoozed)
+
+        harness.advance(by: ReminderTiming.snoozeDuration)
+
+        XCTAssertEqual(notifier.deliveredCount, 2)
+        XCTAssertEqual(harness.engine.phase, .overdue)
+        XCTAssertNil(harness.engine.activeReminderCycle)
+        XCTAssertEqual(harness.statsStore.today.reminderOpportunityCount, 1)
+    }
+
+    func testSnoozedNotificationAcceptedWhileLockedIsRetriedAfterUnlock() throws {
+        let harness = makeHarness {
+            $0.popupEnabled = false
+            $0.notificationsEnabled = true
+        }
+        defer { harness.cleanup() }
+        try harness.triggerReminder()
+        let cycleID = try XCTUnwrap(harness.engine.activeReminderCycle?.id)
+        harness.engine.snooze()
+        harness.notificationManager.defersDelivery = true
+        harness.advance(by: ReminderTiming.snoozeDuration)
+        XCTAssertEqual(harness.engine.phase, .delivering)
+        harness.engine.sessionDidBecomeInactive(at: harness.clock.now)
+
+        XCTAssertEqual(harness.notificationManager.finishDeferredDelivery(), cycleID)
+        XCTAssertEqual(harness.notificationManager.cancelledDeliveryKinds, [.afterSnooze])
+        XCTAssertEqual(harness.engine.phase, .snoozed)
+
+        harness.notificationManager.defersDelivery = false
+        harness.clock.now = harness.clock.now.addingTimeInterval(2)
+        harness.engine.suspensionDidEnd(at: harness.clock.now)
+
+        XCTAssertEqual(harness.engine.phase, .awaitingResponse)
+        XCTAssertEqual(harness.engine.activeReminderCycle?.id, cycleID)
+        XCTAssertEqual(harness.notificationManager.deliveredCount, 3)
+        XCTAssertEqual(harness.statsStore.today.reminderOpportunityCount, 1)
+    }
+
+    func testExpiredMorningReminderForecastStartsAfterLunch() throws {
+        let harness = makeHarness(date: try makeLocalDate(hour: 10, minute: 30)) {
+            $0.intervalMinutes = 50
+            $0.workStartMinutes = 9 * 60
+            $0.workEndMinutes = 18 * 60
+            $0.lunchPauseEnabled = true
+            $0.lunchStartMinutes = 12 * 60
+            $0.lunchEndMinutes = 13 * 60 + 30
+        }
+        defer { harness.cleanup() }
+        try harness.triggerReminder()
+        harness.advance(by: ReminderTiming.responseWindow + 1)
+
+        XCTAssertEqual(harness.engine.phase, .overdue)
+        XCTAssertEqual(harness.engine.nextReminderAt, try makeLocalDate(hour: 14, minute: 20))
+    }
+
+    func testForecastUsesAfternoonBeforeNextBusinessDay() throws {
+        let harness = makeHarness(date: try makeLocalDate(hour: 11, minute: 30)) {
+            $0.intervalMinutes = 50
+            $0.workStartMinutes = 9 * 60
+            $0.workEndMinutes = 18 * 60
+            $0.lunchPauseEnabled = true
+            $0.lunchStartMinutes = 12 * 60
+            $0.lunchEndMinutes = 13 * 60 + 30
+        }
+        defer { harness.cleanup() }
+        harness.start()
+        let expected = try makeLocalDate(hour: 14, minute: 20)
+        XCTAssertEqual(harness.engine.nextReminderAt, expected)
+        harness.move(to: try makeLocalDate(hour: 12, minute: 0))
+        XCTAssertEqual(harness.engine.nextReminderAt, expected)
+        harness.move(to: try makeLocalDate(hour: 13, minute: 30))
+        harness.move(to: expected)
+        XCTAssertEqual(harness.engine.phase, .awaitingResponse)
+    }
+
+    func testFreshForecastDoesNotCountLunchTowardLongInterval() throws {
+        let harness = makeHarness(date: try makeLocalDate(hour: 11, minute: 30)) {
+            $0.intervalMinutes = 240
+            $0.workStartMinutes = 9 * 60
+            $0.workEndMinutes = 18 * 60
+            $0.lunchPauseEnabled = true
+            $0.lunchStartMinutes = 12 * 60
+            $0.lunchEndMinutes = 13 * 60 + 30
+        }
+        defer { harness.cleanup() }
+        harness.start()
+        let expected = try makeLocalDate(hour: 17, minute: 30)
+        XCTAssertEqual(harness.engine.nextReminderAt, expected)
+        harness.move(to: try makeLocalDate(hour: 12, minute: 0))
+        harness.move(to: try makeLocalDate(hour: 13, minute: 30))
+        harness.move(to: expected)
+        XCTAssertEqual(harness.engine.phase, .awaitingResponse)
+    }
+
+    func testSnoozeEligibilityMatchesActionAtLunchBoundary() throws {
+        for (minute, expected) in [(44, true), (45, false), (47, false)] {
+            let harness = makeHarness(date: try makeLocalDate(hour: 11, minute: 38)) {
+                $0.lunchPauseEnabled = true
+                $0.lunchStartMinutes = 12 * 60
+                $0.lunchEndMinutes = 13 * 60 + 30
+            }
+            defer { harness.cleanup() }
+            try harness.triggerReminder()
+            harness.move(to: try makeLocalDate(hour: 11, minute: minute))
+            XCTAssertEqual(harness.engine.canSnooze, expected)
+            harness.engine.snooze()
+            XCTAssertEqual(harness.engine.phase, expected ? .snoozed : .awaitingResponse)
+        }
+    }
+
     func testNoDeliveryChannelsCreateNoFalseOpportunityOrRetryStorm() throws {
         let harness = makeHarness { settings in
             settings.popupEnabled = false
@@ -746,9 +1354,12 @@ final class ReminderEngineTests: XCTestCase {
         harness.engine.startActivity()
         harness.advance(by: 20)
 
+        let dismissedBefore = harness.presenter.dismissedCount
         harness.settingsStore.update { $0.intervalMinutes = 60 }
 
         XCTAssertNotEqual(harness.engine.phase, .guiding)
+        XCTAssertNil(harness.engine.currentReminderText)
+        XCTAssertEqual(harness.presenter.dismissedCount, dismissedBefore + 1)
         XCTAssertEqual(harness.statsStore.today.dailyGoalActivityCount, 0)
         XCTAssertEqual(harness.engine.accumulatedEligibleSeconds, 0)
         XCTAssertEqual(harness.engine.remainingInterval, 60 * 60)
@@ -767,11 +1378,54 @@ final class ReminderEngineTests: XCTestCase {
         harness.start()
         harness.engine.startActivity()
 
+        let dismissedBefore = harness.presenter.dismissedCount
         harness.advance(by: ReminderTiming.guidedActivityDuration)
 
         XCTAssertNotEqual(harness.engine.phase, .guiding)
+        XCTAssertNil(harness.engine.currentReminderText)
+        XCTAssertEqual(harness.presenter.dismissedCount, dismissedBefore + 1)
         XCTAssertEqual(harness.statsStore.today.dailyGoalActivityCount, 0)
         XCTAssertEqual(harness.engine.accumulatedEligibleSeconds, 0)
+    }
+
+    func testOffHoursGuideCrossingMidnightClosesWithoutScoringAndCanRestart() throws {
+        let start = try makeLocalDate(hour: 23, minute: 59).addingTimeInterval(30)
+        let harness = makeHarness(date: start) {
+            $0.workStartMinutes = 9 * 60
+            $0.workEndMinutes = 18 * 60
+        }
+        defer { harness.cleanup() }
+        harness.start()
+        harness.engine.recordManualActivity()
+        let dismissedBefore = harness.presenter.dismissedCount
+        harness.advance(by: 30)
+
+        XCTAssertEqual(harness.engine.phase, .outsideSchedule)
+        XCTAssertNil(harness.engine.currentReminderText)
+        XCTAssertEqual(harness.presenter.dismissedCount, dismissedBefore + 1)
+        XCTAssertEqual(harness.statsStore.today.dailyGoalActivityCount, 0)
+        harness.engine.recordManualActivity()
+        harness.advance(by: 60)
+        XCTAssertEqual(harness.statsStore.today.qualifiedProactiveCount, 1)
+    }
+
+    func testCompletedFeedbackIsNotDismissedEarlyByMidnightOrScheduleChanges() throws {
+        let start = try makeLocalDate(hour: 23, minute: 58).addingTimeInterval(59)
+        let harness = makeHarness(date: start) {
+            $0.workStartMinutes = 9 * 60
+            $0.workEndMinutes = 18 * 60
+        }
+        defer { harness.cleanup() }
+        harness.start()
+        harness.engine.recordManualActivity()
+        harness.advance(by: 60)
+        XCTAssertEqual(harness.presenter.completionMessages.count, 1)
+        let dismissedBefore = harness.presenter.dismissedCount
+
+        harness.advance(by: 1)
+        XCTAssertEqual(harness.presenter.dismissedCount, dismissedBefore)
+        harness.settingsStore.update { $0.intervalMinutes = 60 }
+        XCTAssertEqual(harness.presenter.dismissedCount, dismissedBefore)
     }
 
     func testRestartRestoresAccumulatorButDoesNotCountOfflineTime() {
@@ -1006,7 +1660,8 @@ final class ReminderEngineTests: XCTestCase {
                 reloadTimelines: false
             ),
             sessionStateStore: sessionStore,
-            nowProvider: { clock.now }
+            nowProvider: { clock.now },
+            inputIdleDuration: { clock.inputIdleDuration }
         )
         return Harness(
             storageDirectory: directory,
@@ -1049,13 +1704,23 @@ final class ReminderEngineTests: XCTestCase {
 
     private final class TestClock {
         var now: Date
+        var inputIdleDuration: TimeInterval? = 5
         init(now: Date) { self.now = now }
     }
 
     private final class StubNotificationManager: ReminderNotificationManaging {
         private(set) var deliveredCount = 0
+        var canDeliverNotifications = true
+        private(set) var permissionRefreshCount = 0
+
+        func refreshAuthorizationStatus() { permissionRefreshCount += 1 }
         private(set) var cancelledCycleIDs: [UUID] = []
+        private(set) var cancelledDeliveryKinds: [ReminderNotificationDelivery] = []
         private(set) var languages: [AppLanguage] = []
+        var defersDelivery = false
+        var defersEnqueue = false
+        private var deferredEnqueues: [() -> Void] = []
+        private var deferredDelivery: (id: UUID, completion: (ReminderNotificationSubmission) -> Void)?
         private var results: [Bool]
         private var actionHandler: ((ReminderNotificationAction) -> Void)?
 
@@ -1066,30 +1731,58 @@ final class ReminderEngineTests: XCTestCase {
         func requestAuthorizationIfNeeded() {}
 
         func deliverReminder(
-            body: String,
-            soundEnabled: Bool,
-            completion: @escaping (Bool) -> Void
-        ) {
-            deliverReminder(
-                cycleID: UUID(),
-                body: body,
-                soundEnabled: soundEnabled,
-                completion: completion
-            )
-        }
-
-        func deliverReminder(
             cycleID: UUID,
             body: String,
             soundEnabled: Bool,
-            completion: @escaping (Bool) -> Void
+            allowsSnooze: Bool,
+            delivery: ReminderNotificationDelivery,
+            shouldEnqueue: @escaping () -> Bool,
+            completion: @escaping (ReminderNotificationSubmission) -> Void
         ) {
+            if defersEnqueue {
+                deferredEnqueues.append { [weak self] in
+                    self?.enqueue(cycleID: cycleID, shouldEnqueue: shouldEnqueue, completion: completion)
+                }
+                return
+            }
+            enqueue(cycleID: cycleID, shouldEnqueue: shouldEnqueue, completion: completion)
+        }
+
+        private func enqueue(
+            cycleID: UUID,
+            shouldEnqueue: () -> Bool,
+            completion: @escaping (ReminderNotificationSubmission) -> Void
+        ) {
+            guard shouldEnqueue() else {
+                completion(.deferred)
+                return
+            }
             deliveredCount += 1
-            completion(results.isEmpty ? true : results.removeFirst())
+            if defersDelivery {
+                deferredDelivery = (cycleID, completion)
+                return
+            }
+            completion(results.isEmpty || results.removeFirst() ? .delivered : .failed)
+        }
+
+        func finishDeferredEnqueue() {
+            guard !deferredEnqueues.isEmpty else { return }
+            deferredEnqueues.removeFirst()()
+        }
+
+        func finishDeferredDelivery() -> UUID? {
+            guard let delivery = deferredDelivery else { return nil }
+            deferredDelivery = nil
+            delivery.completion(.delivered)
+            return delivery.id
         }
 
         func cancelReminder(cycleID: UUID) {
             cancelledCycleIDs.append(cycleID)
+        }
+
+        func cancelReminder(cycleID: UUID, delivery: ReminderNotificationDelivery) {
+            cancelledDeliveryKinds.append(delivery)
         }
 
         func setLanguage(_ language: AppLanguage) {

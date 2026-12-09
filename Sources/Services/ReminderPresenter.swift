@@ -141,9 +141,19 @@ final class ReminderPresenter: NSObject, NSWindowDelegate {
     }
 
     func present(message: String, completion: @escaping (ReminderAction) -> Void) {
-        present(content: ReminderPopupView(message: message, language: language) { [weak self] action in
-            self?.handlePresentedAction(action)
-        }, completion: completion)
+        present(message: message, snoozeIsAvailable: { _ in true }, completion: completion)
+    }
+
+    func present(
+        message: String, snoozeIsAvailable: @escaping (Date) -> Bool,
+        completion: @escaping (ReminderAction) -> Void
+    ) {
+        present(content: ReminderPopupView(
+            message: message,
+            language: language,
+            snoozeIsAvailable: snoozeIsAvailable,
+            onAction: { [weak self] action in self?.handlePresentedAction(action) }
+        ), takesKeyboardFocus: false, completion: completion)
     }
 
     func presentGuide(endsAt: Date, completion: @escaping (ReminderAction) -> Void) {
@@ -161,7 +171,7 @@ final class ReminderPresenter: NSObject, NSWindowDelegate {
                 guideEndsAt: currentDeadline
             ) { [weak self] action in
                 self?.handlePresentedAction(action)
-            }, completion: completion)
+            }, takesKeyboardFocus: true, completion: completion)
         }
     }
 
@@ -203,12 +213,14 @@ final class ReminderPresenter: NSObject, NSWindowDelegate {
         completion = nil
         automaticDismissTask?.cancel()
 
+        let closesAt = Date().addingTimeInterval(ReminderTiming.completionFeedbackDuration)
         let contentSize = panel.contentRect(forFrameRect: panel.frame).size
         let hostingController = NSHostingController(
             rootView: ReminderPopupView(
                 message: message,
                 language: language,
                 isCompletion: true,
+                completionClosesAt: closesAt,
                 onAction: { [weak self] _ in
                     self?.dismissGuideCompletion()
                 }
@@ -224,7 +236,7 @@ final class ReminderPresenter: NSObject, NSWindowDelegate {
 
         automaticDismissTask = Task { @MainActor [weak self, weak panel] in
             try? await Task.sleep(
-                for: .seconds(ReminderTiming.completionFeedbackDuration)
+                for: .seconds(max(closesAt.timeIntervalSinceNow, 0))
             )
             guard !Task.isCancelled,
                   let self,
@@ -297,13 +309,19 @@ final class ReminderPresenter: NSObject, NSWindowDelegate {
             isGuiding: currentView.isGuiding,
             isCompletion: currentView.isCompletion,
             guideEndsAt: currentView.guideEndsAt,
+            completionClosesAt: currentView.completionClosesAt,
+            snoozeIsAvailable: currentView.snoozeIsAvailable,
             onAction: currentView.onAction
         )
         panel.title = language.text("SitRight 坐正", "SitRight")
         panel.setContentSize(contentSize)
     }
 
-    private func present(content: some View, completion: @escaping (ReminderAction) -> Void) {
+    private func present(
+        content: some View,
+        takesKeyboardFocus: Bool,
+        completion: @escaping (ReminderAction) -> Void
+    ) {
         dismiss()
         presentedCompletionOutcome = nil
         self.completion = completion
@@ -328,7 +346,10 @@ final class ReminderPresenter: NSObject, NSWindowDelegate {
 
         self.panel = panel
         panel.center()
-        panel.makeKey()
+        panel.becomesKeyOnlyIfNeeded = !takesKeyboardFocus
+        if takesKeyboardFocus {
+            panel.makeKey()
+        }
         panel.orderFrontRegardless()
     }
 

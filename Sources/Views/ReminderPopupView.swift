@@ -70,6 +70,8 @@ struct ReminderPopupView: View {
     let isGuiding: Bool
     let isCompletion: Bool
     let guideEndsAt: Date?
+    let completionClosesAt: Date?
+    let snoozeIsAvailable: ((Date) -> Bool)?
     let onAction: (ReminderAction) -> Void
     let layoutObserver: ((ReminderPopupLayoutElement, CGRect) -> Void)?
 
@@ -82,6 +84,8 @@ struct ReminderPopupView: View {
         isGuiding: Bool = false,
         isCompletion: Bool = false,
         guideEndsAt: Date? = nil,
+        completionClosesAt: Date? = nil,
+        snoozeIsAvailable: ((Date) -> Bool)? = nil,
         onAction: @escaping (ReminderAction) -> Void,
         layoutObserver: ((ReminderPopupLayoutElement, CGRect) -> Void)? = nil
     ) {
@@ -90,6 +94,8 @@ struct ReminderPopupView: View {
         self.isGuiding = isGuiding
         self.isCompletion = isCompletion
         self.guideEndsAt = guideEndsAt
+        self.completionClosesAt = completionClosesAt
+        self.snoozeIsAvailable = snoozeIsAvailable
         self.onAction = onAction
         self.layoutObserver = layoutObserver
     }
@@ -170,16 +176,13 @@ struct ReminderPopupView: View {
     @ViewBuilder
     private var actionSurface: some View {
         if isCompletion {
-            Button(language.text("知道了", "Done")) {
-                onAction(.dismissed)
+            if completionClosesAt != nil {
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    completionButton(title: completionButtonTitle(at: context.date))
+                }
+            } else {
+                completionButton(title: language.text("知道了", "Done"))
             }
-            .buttonStyle(.borderedProminent)
-            .keyboardShortcut(.defaultAction)
-            .reportReminderPopupLayout(.done, to: layoutObserver)
-            .accessibilityHint(language.text(
-                "关闭活动完成反馈",
-                "Close the break completion message"
-            ))
         } else if isGuiding {
             Button {
                 onAction(.dismissed)
@@ -197,6 +200,26 @@ struct ReminderPopupView: View {
                 verticalActions
             }
         }
+    }
+
+    func completionButtonTitle(at date: Date) -> String {
+        guard let completionClosesAt else { return language.text("知道了", "Done") }
+        let remaining = max(Int(ceil(completionClosesAt.timeIntervalSince(date))), 0)
+        return language.text("知道了（\(remaining) 秒）", "Done (\(remaining)s)")
+    }
+
+    private func completionButton(title: String) -> some View {
+        Button(title) {
+            onAction(.dismissed)
+        }
+        .monospacedDigit()
+        .buttonStyle(.borderedProminent)
+        .keyboardShortcut(.defaultAction)
+        .reportReminderPopupLayout(.done, to: layoutObserver)
+        .accessibilityHint(language.text(
+            "关闭活动完成反馈；倒计时结束时自动关闭",
+            "Close the break completion message. It closes automatically when the countdown ends."
+        ))
     }
 
     private var horizontalActions: some View {
@@ -244,17 +267,25 @@ struct ReminderPopupView: View {
             .reportReminderPopupLayout(.completed, to: layoutObserver)
 
         case .snoozed:
-            Button {
-                onAction(.snoozed)
-            } label: {
-                Label(
-                    language.text("延后 5 分钟", "Remind me in 5 minutes"),
-                    systemImage: "clock.arrow.circlepath"
-                )
-                    .frame(maxWidth: fillsWidth ? .infinity : nil)
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                Button {
+                    guard snoozeIsAvailable?(Date()) ?? true else { return }
+                    onAction(.snoozed)
+                } label: {
+                    Label(
+                        language.text("延后 5 分钟", "Remind me in 5 minutes"),
+                        systemImage: "clock.arrow.circlepath"
+                    )
+                        .frame(maxWidth: fillsWidth ? .infinity : nil)
+                }
+                .buttonStyle(.bordered)
+                .disabled(!(snoozeIsAvailable?(context.date) ?? true))
+                .help(language.text(
+                    "本轮已延后过，或剩余提醒时段不足时不可用。",
+                    "Unavailable if already snoozed or not enough time remains."
+                ))
+                .reportReminderPopupLayout(.snoozed, to: layoutObserver)
             }
-            .buttonStyle(.bordered)
-            .reportReminderPopupLayout(.snoozed, to: layoutObserver)
 
         case .pausedToday:
             Button {

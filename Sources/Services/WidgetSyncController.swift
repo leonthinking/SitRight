@@ -97,7 +97,12 @@ private extension WidgetSnapshot {
 
 private extension WidgetSnapshot.ActivityPhase {
     init(_ phase: ReminderPhase) {
-        self = WidgetSnapshot.ActivityPhase(rawValue: phase.rawValue) ?? .accumulating
+        switch phase {
+        case .waitingForIdle, .menuBarOnly:
+            self = .overdue
+        default:
+            self = WidgetSnapshot.ActivityPhase(rawValue: phase.rawValue) ?? .accumulating
+        }
     }
 }
 

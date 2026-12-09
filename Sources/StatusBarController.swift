@@ -40,12 +40,17 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         let rootView = MenuPanelView(
             engine: container.engine,
             refreshController: menuPanelRefreshController,
+            onRequestResize: { [weak self] in
+                guard let self, self.popover.isShown else { return }
+                self.schedulePopoverResize(for: .layoutChange)
+            },
             onRequestClose: { [weak self] in
                 self?.popover.performClose(nil)
             }
         )
             .environmentObject(container.settingsStore)
             .environmentObject(container.statsStore)
+            .environmentObject(container.notificationManager)
             .environmentObject(container.updateController)
             .environment(
                 \.settingsWindowActivationController,

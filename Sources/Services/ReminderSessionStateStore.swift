@@ -10,6 +10,8 @@ enum ReminderPauseState: Equatable {
 struct ReminderRuntimeCheckpoint: Codable, Equatable {
     var accumulatedEligibleSeconds: TimeInterval
     var opportunityCooldownSeconds: TimeInterval
+    var automaticReminderWaitingSince: Date? = nil
+    var menuBarOnlySince: Date? = nil
 
     static let empty = ReminderRuntimeCheckpoint(
         accumulatedEligibleSeconds: 0,
@@ -36,6 +38,8 @@ final class ReminderSessionStateStore {
         var opportunityCooldownSeconds: TimeInterval?
         var suspensionStartedAt: Date?
         var suspensionIsSleep: Bool?
+        var automaticReminderWaitingSince: Date?
+        var menuBarOnlySince: Date?
     }
 
     private let defaults: UserDefaults
@@ -100,7 +104,9 @@ final class ReminderSessionStateStore {
         guard let persisted = decodedState() else { return .empty }
         return ReminderRuntimeCheckpoint(
             accumulatedEligibleSeconds: max(persisted.accumulatedEligibleSeconds ?? 0, 0),
-            opportunityCooldownSeconds: max(persisted.opportunityCooldownSeconds ?? 0, 0)
+            opportunityCooldownSeconds: max(persisted.opportunityCooldownSeconds ?? 0, 0),
+            automaticReminderWaitingSince: persisted.automaticReminderWaitingSince,
+            menuBarOnlySince: persisted.menuBarOnlySince
         )
     }
 
@@ -115,6 +121,8 @@ final class ReminderSessionStateStore {
         )
         persisted.accumulatedEligibleSeconds = max(checkpoint.accumulatedEligibleSeconds, 0)
         persisted.opportunityCooldownSeconds = max(checkpoint.opportunityCooldownSeconds, 0)
+        persisted.automaticReminderWaitingSince = checkpoint.automaticReminderWaitingSince
+        persisted.menuBarOnlySince = checkpoint.menuBarOnlySince
         persist(persisted)
     }
 

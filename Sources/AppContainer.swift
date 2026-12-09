@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 @MainActor
@@ -59,7 +60,13 @@ final class AppContainer: ObservableObject {
             notificationManager: notificationManager,
             reminderPresenter: reminderPresenter,
             widgetSyncController: widgetSyncController,
-            sessionStateStore: reminderSessionStateStore
+            sessionStateStore: reminderSessionStateStore,
+            inputIdleDuration: {
+                // kCGAnyInputEventType is a C macro that Swift doesn't import.
+                guard let anyInput = CGEventType(rawValue: UInt32.max) else { return nil }
+                let seconds = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: anyInput)
+                return seconds.isFinite && seconds >= 0 ? seconds : nil
+            }
         )
         self.engine = engine
         self.systemActivityMonitor = ReminderSystemActivityMonitor(engine: engine)

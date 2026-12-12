@@ -22,6 +22,7 @@ final class WidgetSyncController {
         responseDeadline: Date? = nil,
         snoozedUntil: Date? = nil,
         guideStartedAt: Date? = nil,
+        guideEndsAt: Date? = nil,
         statusText: String,
         now: Date
     ) {
@@ -47,7 +48,7 @@ final class WidgetSyncController {
             responseDeadline: responseDeadline,
             snoozedUntil: snoozedUntil,
             guideStartedAt: guideStartedAt,
-            guideEndsAt: guideStartedAt?.addingTimeInterval(ReminderTiming.guidedActivityDuration)
+            guideEndsAt: guideEndsAt ?? guideStartedAt?.addingTimeInterval(ReminderTiming.guidedActivityDuration)
         )
 
         guard lastSnapshot?.reloadRelevantFields != snapshot.reloadRelevantFields else {
@@ -91,6 +92,7 @@ private extension WidgetSnapshot {
         fields.append(responseDeadline.map { String(Int($0.timeIntervalSince1970)) } ?? "nil")
         fields.append(snoozedUntil.map { String(Int($0.timeIntervalSince1970)) } ?? "nil")
         fields.append(guideStartedAt.map { String(Int($0.timeIntervalSince1970)) } ?? "nil")
+        fields.append(guideEndsAt.map { String(Int($0.timeIntervalSince1970)) } ?? "nil")
         return fields.joined(separator: "|")
     }
 }

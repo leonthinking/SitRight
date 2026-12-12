@@ -30,6 +30,14 @@ No tracked tasks yet.
 
 ## Done
 
+### TASK-20261212-reminder-audit
+
+- Status: Done (local implementation)
+- Goal: Align reminder timing across restarts and overlapping suspensions, preserve cycle ownership on cancellation and recovery, and restore settings layout test coverage.
+- Impacted areas: ReminderEngine, runtime checkpoints and activity monitoring, StatsStore, shared activity history, Widget deadlines and progress, settings and engine regression tests.
+- Verification: The initial 324-test suite had one failing picker test. Twenty new tests and the repaired accessibility-based picker check pass in the full 344-test suite. Two independent reviews identified timing, backup recovery, and concurrent writer cases that were reproduced and repaired. The Release App and Widget build succeeded.
+- Handoff notes: Undated legacy cadence progress resets once when no continuous work period can be established. Sleep and lock scenarios use simulated events. The local build lacks the TeamIdentifier required for App Group access. No installation or release was performed.
+
 ### TASK-20260903-system-default-language
 
 - Status: Done

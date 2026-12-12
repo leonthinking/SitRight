@@ -3,6 +3,126 @@ import XCTest
 
 @MainActor
 final class ReminderEngineTests: XCTestCase {
+    func testCancellingPromptedGuideSkipsOnceAndWaitsForNextInterval() throws {
+        let harness = makeHarness()
+        defer { harness.cleanup() }
+        try harness.triggerReminder()
+        harness.engine.startActivity()
+        harness.advance(by: 10)
+        harness.presenter.send(.dismissed)
+
+        XCTAssertNil(harness.engine.activeReminderCycle)
+        XCTAssertEqual(harness.statsStore.today.skippedCount, 1)
+        XCTAssertEqual(harness.statsStore.today.completedCount, 0)
+        XCTAssertEqual(harness.engine.nextReminderAt, harness.clock.now.addingTimeInterval(300))
+        harness.advance(by: 299)
+        XCTAssertEqual(harness.statsStore.today.reminderOpportunityCount, 1)
+        harness.advance(by: 1)
+        XCTAssertEqual(harness.engine.phase, .awaitingResponse)
+        XCTAssertEqual(harness.statsStore.today.reminderOpportunityCount, 2)
+    }
+
+    func testUnwritableHistoryEndsGuideWithoutSuccessOrOverwritingFiles() throws {
+        for prompted in [false, true] {
+            let harness = makeHarness()
+            defer { harness.cleanup() }
+            if prompted {
+                try harness.triggerReminder()
+            } else {
+                harness.start()
+            }
+            harness.engine.startActivity()
+            XCTAssertEqual(harness.engine.phase, .guiding)
+            let files = [ActivityHistoryStore.fileName, ActivityHistoryStore.backupFileName]
+                .map { harness.storageDirectory.appendingPathComponent($0) }
+            let invalid = Data("unreadable-history".utf8)
+            for file in files { try invalid.write(to: file) }
+            let dismissedBefore = harness.presenter.dismissedCount
+
+            harness.advance(by: ReminderTiming.guidedActivityDuration)
+            XCTAssertNotEqual(harness.engine.phase, .guiding)
+            XCTAssertNil(harness.engine.activeReminderCycle)
+            XCTAssertNotNil(harness.statsStore.lastErrorMessage)
+            harness.advance(by: 1)
+            XCTAssertEqual(harness.presenter.dismissedCount, dismissedBefore + 1)
+            XCTAssertTrue(harness.presenter.completionMessages.isEmpty)
+            XCTAssertEqual(harness.statsStore.today.completedCount, 0)
+            for file in files { XCTAssertEqual(try Data(contentsOf: file), invalid) }
+        }
+    }
+
+    func testExternallySettledGuideExitsAndPreservesOtherWritersOutcome() throws {
+        let harness = makeHarness()
+        defer { harness.cleanup() }
+        try harness.triggerReminder()
+        harness.engine.startActivity()
+        let cycleID = try XCTUnwrap(harness.engine.activeReminderCycle?.id)
+        _ = try ActivityHistoryStore.resolveReminderCycle(
+            id: cycleID, outcome: .expired, at: harness.clock.now,
+            storageDirectory: harness.storageDirectory
+        )
+        harness.advance(by: ReminderTiming.guidedActivityDuration)
+        harness.advance(by: 1)
+        XCTAssertEqual(harness.engine.phase, .overdue)
+        XCTAssertNil(harness.engine.activeReminderCycle)
+        XCTAssertTrue(harness.presenter.completionMessages.isEmpty)
+        XCTAssertEqual(harness.statsStore.today.completedCount, 0)
+        XCTAssertEqual(harness.statsStore.today.reminderOpportunityCount, 1)
+        XCTAssertEqual(harness.statsStore.today.reminderCycles.first?.outcome, .expired)
+    }
+
+    func testRecoveringPreGuideBackupDoesNotStrandAnUnownedPendingCycle() throws {
+        enum RecoveryPath: CaseIterable { case direct, afterSleep, widgetRead }
+        for path in RecoveryPath.allCases {
+            let harness = makeHarness()
+            defer { harness.cleanup() }
+            try harness.triggerReminder()
+            harness.engine.startActivity()
+            try Data("damaged".utf8).write(
+                to: harness.storageDirectory.appendingPathComponent(ActivityHistoryStore.fileName)
+            )
+            if path == .afterSleep {
+                harness.engine.suspensionDidBegin(.sleep, at: harness.clock.now)
+                harness.advance(by: 20)
+                harness.engine.suspensionDidEnd(.sleep, at: harness.clock.now)
+            } else if path == .widgetRead {
+                _ = ActivityHistoryStore.loadForDisplay(storageDirectory: harness.storageDirectory)
+            }
+            harness.advance(by: ReminderTiming.guidedActivityDuration)
+            if path != .widgetRead {
+                XCTAssertEqual(harness.statsStore.lastErrorMessage, "活动记录已从备份恢复")
+            }
+            XCTAssertEqual(harness.statsStore.today.completedCount, 0)
+            XCTAssertEqual(harness.statsStore.today.reminderCycles.first?.outcome, .expired)
+            XCTAssertNil(try ActivityHistoryStore.latestPendingCycle(storageDirectory: harness.storageDirectory))
+            XCTAssertTrue(harness.engine.canRecordManualActivity)
+            XCTAssertTrue(harness.presenter.completionMessages.isEmpty)
+        }
+    }
+
+    func testCancellingSuspendedGuideCannotSkipAnotherWritersReminder() throws {
+        let harness = makeHarness()
+        defer { harness.cleanup() }
+        try harness.triggerReminder()
+        harness.engine.startActivity()
+        let originalID = try XCTUnwrap(harness.engine.activeReminderCycle?.id)
+        harness.engine.suspensionDidBegin(.sleep, at: harness.clock.now)
+        harness.advance(by: 20)
+        _ = try ActivityHistoryStore.resolveReminderCycle(
+            id: originalID, outcome: .expired, at: harness.clock.now,
+            storageDirectory: harness.storageDirectory
+        )
+        let otherID = UUID()
+        _ = try ActivityHistoryStore.beginReminderCycle(
+            id: otherID, at: harness.clock.now, storageDirectory: harness.storageDirectory
+        )
+        harness.engine.suspensionDidEnd(.sleep, at: harness.clock.now)
+        harness.presenter.send(.dismissed)
+        let latest = try ActivityHistoryStore.latestPendingCycle(storageDirectory: harness.storageDirectory)
+        XCTAssertEqual(latest?.id, otherID)
+        XCTAssertEqual(harness.statsStore.today.skippedCount, 0)
+    }
+
     func testReminderStartsAfterAccumulatingEligibleThreshold() throws {
         let harness = makeHarness()
         defer { harness.cleanup() }
@@ -961,7 +1081,7 @@ final class ReminderEngineTests: XCTestCase {
         harness.notificationManager.defersDelivery = true
         harness.advance(by: ReminderTiming.snoozeDuration)
         XCTAssertEqual(harness.engine.phase, .delivering)
-        harness.engine.sessionDidBecomeInactive(at: harness.clock.now)
+        harness.engine.suspensionDidBegin(.sessionInactive, at: harness.clock.now)
 
         XCTAssertEqual(harness.notificationManager.finishDeferredDelivery(), cycleID)
         XCTAssertEqual(harness.notificationManager.cancelledDeliveryKinds, [.afterSnooze])
@@ -969,7 +1089,7 @@ final class ReminderEngineTests: XCTestCase {
 
         harness.notificationManager.defersDelivery = false
         harness.clock.now = harness.clock.now.addingTimeInterval(2)
-        harness.engine.suspensionDidEnd(at: harness.clock.now)
+        harness.engine.suspensionDidEnd(.sessionInactive, at: harness.clock.now)
 
         XCTAssertEqual(harness.engine.phase, .awaitingResponse)
         XCTAssertEqual(harness.engine.activeReminderCycle?.id, cycleID)
@@ -1200,10 +1320,10 @@ final class ReminderEngineTests: XCTestCase {
         harness.advance(by: 4 * 60)
         let lockedAt = harness.clock.now
 
-        harness.engine.sessionDidBecomeInactive(at: lockedAt)
+        harness.engine.suspensionDidBegin(.sessionInactive, at: lockedAt)
         harness.clock.now = lockedAt.addingTimeInterval(5 * 60)
         harness.engine.tick()
-        harness.engine.suspensionDidEnd(at: harness.clock.now)
+        harness.engine.suspensionDidEnd(.sessionInactive, at: harness.clock.now)
 
         XCTAssertEqual(harness.engine.accumulatedEligibleSeconds, 4 * 60)
         XCTAssertEqual(harness.engine.remainingInterval, 60)
@@ -1216,9 +1336,9 @@ final class ReminderEngineTests: XCTestCase {
         harness.advance(by: 4 * 60)
         let lockedAt = harness.clock.now
 
-        harness.engine.sessionDidBecomeInactive(at: lockedAt)
+        harness.engine.suspensionDidBegin(.sessionInactive, at: lockedAt)
         harness.clock.now = lockedAt.addingTimeInterval(10 * 60)
-        harness.engine.suspensionDidEnd(at: harness.clock.now)
+        harness.engine.suspensionDidEnd(.sessionInactive, at: harness.clock.now)
 
         XCTAssertEqual(harness.engine.accumulatedEligibleSeconds, 0)
         XCTAssertEqual(harness.engine.remainingInterval, 5 * 60)
@@ -1233,9 +1353,9 @@ final class ReminderEngineTests: XCTestCase {
         sleepHarness.advance(by: 20)
         XCTAssertEqual(sleepHarness.engine.accumulatedEligibleSeconds, 20)
         let sleptAt = sleepHarness.clock.now
-        sleepHarness.engine.systemWillSleep(at: sleptAt)
+        sleepHarness.engine.suspensionDidBegin(.sleep, at: sleptAt)
         sleepHarness.clock.now = sleptAt.addingTimeInterval(30)
-        sleepHarness.engine.suspensionDidEnd(at: sleepHarness.clock.now)
+        sleepHarness.engine.suspensionDidEnd(.sleep, at: sleepHarness.clock.now)
         XCTAssertEqual(sleepHarness.engine.guideElapsedSeconds, 20)
         XCTAssertEqual(sleepHarness.engine.accumulatedEligibleSeconds, 20)
         XCTAssertEqual(
@@ -1253,15 +1373,236 @@ final class ReminderEngineTests: XCTestCase {
         lockHarness.advance(by: 20)
         XCTAssertEqual(lockHarness.engine.accumulatedEligibleSeconds, 20)
         let lockedAt = lockHarness.clock.now
-        lockHarness.engine.sessionDidBecomeInactive(at: lockedAt)
+        lockHarness.engine.suspensionDidBegin(.sessionInactive, at: lockedAt)
         lockHarness.clock.now = lockedAt.addingTimeInterval(30)
-        lockHarness.engine.suspensionDidEnd(at: lockHarness.clock.now)
+        lockHarness.engine.suspensionDidEnd(.sessionInactive, at: lockHarness.clock.now)
         XCTAssertEqual(lockHarness.engine.guideElapsedSeconds, 50)
         XCTAssertEqual(lockHarness.engine.accumulatedEligibleSeconds, 20)
         XCTAssertEqual(
             lockHarness.presenter.guideDeadlines,
             [lockedAt.addingTimeInterval(40)]
         )
+    }
+
+    func testOverlappingLocksSubtractSleepAndOnlyResumeOnceAllSourcesEnd() throws {
+        let harness = makeHarness()
+        defer { harness.cleanup() }
+        harness.start()
+        harness.engine.startActivity()
+        harness.advance(by: 20)
+        let snapshotURL = harness.storageDirectory.appendingPathComponent(WidgetSnapshotStore.fileName)
+        let originalSnapshot = try Data(contentsOf: snapshotURL)
+
+        harness.engine.suspensionDidBegin(.screenLocked, at: harness.clock.now)
+        harness.advance(by: 5)
+        harness.engine.suspensionDidBegin(.sleep, at: harness.clock.now)
+        harness.advance(by: 60)
+        harness.engine.suspensionDidBegin(.sleep, at: harness.clock.now)
+        harness.engine.suspensionDidBegin(.sessionInactive, at: harness.clock.now)
+        harness.advance(by: 30)
+        harness.engine.suspensionDidEnd(.sleep, at: harness.clock.now)
+        harness.engine.suspensionDidEnd(.sleep, at: harness.clock.now)
+        harness.engine.suspensionDidEnd(.screenLocked, at: harness.clock.now)
+        harness.advance(by: 5)
+        XCTAssertEqual(harness.engine.guideElapsedSeconds, 20)
+        XCTAssertEqual(try Data(contentsOf: snapshotURL), originalSnapshot)
+
+        harness.engine.suspensionDidEnd(.sessionInactive, at: harness.clock.now)
+        XCTAssertEqual(harness.engine.guideElapsedSeconds, 30)
+        XCTAssertEqual(harness.engine.accumulatedEligibleSeconds, 20)
+        XCTAssertEqual(harness.statsStore.today.dailyGoalActivityCount, 0)
+        let newDeadline = harness.clock.now.addingTimeInterval(30)
+        XCTAssertEqual(harness.presenter.guideDeadlines.last, newDeadline)
+        let snapshot = WidgetSnapshotStore.load(storageDirectory: harness.storageDirectory)
+        XCTAssertEqual(snapshot.guideEndsAt, newDeadline)
+        XCTAssertEqual(snapshot.progress(at: harness.clock.now), 0.5, accuracy: 0.001)
+        harness.advance(by: 30)
+        XCTAssertEqual(harness.statsStore.today.dailyGoalActivityCount, 1)
+    }
+
+    func testOverlappingSuspensionsUseCombinedDurationForLongSuspensionReset() {
+        let harness = makeHarness()
+        defer { harness.cleanup() }
+        harness.start()
+        harness.engine.startActivity()
+        harness.advance(by: 15)
+        harness.engine.suspensionDidBegin(.sleep, at: harness.clock.now)
+        harness.advance(by: 240)
+        harness.engine.suspensionDidBegin(.screenLocked, at: harness.clock.now)
+        harness.advance(by: 120)
+        harness.engine.suspensionDidEnd(.sleep, at: harness.clock.now)
+        harness.advance(by: 240)
+        harness.engine.suspensionDidEnd(.screenLocked, at: harness.clock.now)
+        XCTAssertEqual(harness.engine.phase, .accumulating)
+        XCTAssertEqual(harness.engine.accumulatedEligibleSeconds, 0)
+        XCTAssertEqual(harness.statsStore.today.dailyGoalActivityCount, 0)
+    }
+
+    func testShortLockPreservesRemainingWorkTimeForProactiveProtection() throws {
+        let harness = makeHarness { $0.intervalMinutes = 20 }
+        defer { harness.cleanup() }
+        harness.start()
+        let originalDeadline = try XCTUnwrap(harness.engine.nextReminderAt)
+        harness.advance(by: 8 * 60)
+        harness.engine.startActivity()
+        harness.advance(by: 20)
+        harness.engine.suspensionDidBegin(.screenLocked, at: harness.clock.now)
+        harness.advance(by: 5 * 60)
+        harness.engine.suspensionDidEnd(.screenLocked, at: harness.clock.now)
+        XCTAssertEqual(harness.statsStore.today.qualifiedProactiveCount, 1)
+        XCTAssertEqual(harness.engine.nextReminderAt, originalDeadline.addingTimeInterval(5 * 60))
+        XCTAssertEqual(harness.engine.accumulatedEligibleSeconds, 8 * 60 + 20)
+    }
+
+    func testOverlappingSuspensionsShiftResponseDeadlineOnlyOnce() throws {
+        let harness = makeHarness()
+        defer { harness.cleanup() }
+        try harness.triggerReminder()
+        let deadline = try XCTUnwrap(harness.engine.activeReminderCycle?.responseDeadline)
+        harness.engine.suspensionDidBegin(.screenLocked, at: harness.clock.now)
+        harness.advance(by: 60)
+        harness.engine.suspensionDidBegin(.sleep, at: harness.clock.now)
+        harness.advance(by: 60)
+        harness.engine.suspensionDidEnd(.screenLocked, at: harness.clock.now)
+        XCTAssertEqual(harness.engine.activeReminderCycle?.responseDeadline, deadline)
+        harness.advance(by: 60)
+        harness.engine.suspensionDidEnd(.sleep, at: harness.clock.now)
+        XCTAssertEqual(harness.engine.activeReminderCycle?.responseDeadline, deadline.addingTimeInterval(180))
+        XCTAssertEqual(harness.statsStore.today.reminderOpportunityCount, 1)
+    }
+
+    func testTimedPauseKeepsOriginalDeadlineDuringSleepAndExpiresWithoutAnotherDelay() {
+        let harness = makeHarness()
+        defer { harness.cleanup() }
+        harness.start()
+        harness.engine.pause(minutes: 15)
+        let deadline = harness.clock.now.addingTimeInterval(15 * 60)
+        XCTAssertEqual(harness.engine.nextReminderAt, deadline)
+        harness.engine.suspensionDidBegin(.sleep, at: harness.clock.now)
+        harness.advance(by: 12 * 60)
+        harness.engine.suspensionDidEnd(.sleep, at: harness.clock.now)
+        XCTAssertEqual(harness.engine.state, .paused(until: deadline))
+        XCTAssertEqual(harness.engine.nextReminderAt, deadline)
+        harness.engine.suspensionDidBegin(.screenLocked, at: harness.clock.now)
+        harness.advance(by: 4 * 60)
+        harness.engine.suspensionDidEnd(.screenLocked, at: harness.clock.now)
+        XCTAssertEqual(harness.engine.phase, .accumulating)
+        XCTAssertEqual(harness.engine.remainingInterval, 5 * 60)
+    }
+
+    func testPauseTodayPublishesMidnightDeadlineImmediately() throws {
+        let harness = makeHarness(date: try makeLocalDate(hour: 14, minute: 30))
+        defer { harness.cleanup() }
+        harness.start()
+        harness.engine.pauseToday()
+        let deadline = try makeLocalDate(day: 2, hour: 0, minute: 0)
+        XCTAssertEqual(harness.engine.nextReminderAt, deadline)
+        XCTAssertEqual(WidgetSnapshotStore.load(storageDirectory: harness.storageDirectory).nextReminderAt, deadline)
+    }
+
+    func testShortSleepAcrossLunchStartDiscardsMorningWork() throws {
+        let harness = makeHarness(date: try makeLocalDate(hour: 11, minute: 55)) {
+            $0.lunchPauseEnabled = true
+        }
+        defer { harness.cleanup() }
+        harness.start()
+        harness.advance(by: 4 * 60)
+        harness.engine.suspensionDidBegin(.sleep, at: harness.clock.now)
+        harness.advance(by: 2 * 60)
+        harness.engine.suspensionDidEnd(.sleep, at: harness.clock.now)
+        XCTAssertEqual(harness.engine.phase, .outsideSchedule)
+        XCTAssertEqual(harness.engine.accumulatedEligibleSeconds, 0)
+    }
+
+    func testRestartAfterLongSuspensionExpiresPendingCycleAndResetsCadence() throws {
+        let defaults = makeDefaults()
+        let directory = temporaryDirectory()
+        let first = makeHarness(storageDirectory: directory, defaults: defaults)
+        defer { first.cleanup() }
+        try first.triggerReminder()
+        first.engine.suspensionDidBegin(.screenLocked, at: first.clock.now)
+        let restarted = makeHarness(
+            storageDirectory: directory, defaults: defaults,
+            date: first.clock.now.addingTimeInterval(ReminderTiming.longSuspensionThreshold)
+        )
+        restarted.start()
+        XCTAssertNil(restarted.engine.activeReminderCycle)
+        XCTAssertNil(restarted.statsStore.latestPendingCycle)
+        XCTAssertEqual(restarted.engine.phase, .accumulating)
+        XCTAssertEqual(restarted.engine.accumulatedEligibleSeconds, 0)
+        XCTAssertEqual(restarted.statsStore.today.reminderOpportunityCount, 1)
+    }
+
+    func testRestartAfterShortSleepFreezesPendingOrSnoozedWindowExactlyOnce() throws {
+        for snoozed in [false, true] {
+            let defaults = makeDefaults()
+            let directory = temporaryDirectory()
+            let first = makeHarness(storageDirectory: directory, defaults: defaults)
+            defer { first.cleanup() }
+            try first.triggerReminder()
+            if snoozed { first.engine.snooze() }
+            let cycle = try XCTUnwrap(first.engine.activeReminderCycle)
+            let deadline = try XCTUnwrap(first.engine.nextReminderAt)
+            first.move(to: deadline.addingTimeInterval(-60))
+            first.engine.suspensionDidBegin(.sleep, at: first.clock.now)
+
+            let wake = first.clock.now.addingTimeInterval(120)
+            for launch in [wake, wake.addingTimeInterval(2)] {
+                let restarted = makeHarness(storageDirectory: directory, defaults: defaults, date: launch)
+                restarted.start()
+                XCTAssertEqual(restarted.engine.phase, snoozed ? .snoozed : .awaitingResponse)
+                XCTAssertEqual(restarted.engine.activeReminderCycle?.id, cycle.id)
+                XCTAssertEqual(restarted.engine.nextReminderAt, deadline.addingTimeInterval(120))
+                XCTAssertEqual(restarted.statsStore.today.reminderOpportunityCount, 1)
+            }
+        }
+    }
+
+    func testLockBetweenTicksIncludesAwakeFractionBeforeFreeze() {
+        let harness = makeHarness()
+        defer { harness.cleanup() }
+        harness.start()
+        harness.engine.startActivity()
+        harness.advance(by: 20)
+        harness.clock.now = harness.clock.now.addingTimeInterval(0.5)
+        harness.engine.suspensionDidBegin(.screenLocked, at: harness.clock.now)
+        XCTAssertEqual(harness.engine.accumulatedEligibleSeconds, 20.5)
+        harness.advance(by: 39.5)
+        harness.engine.suspensionDidEnd(.screenLocked, at: harness.clock.now)
+        XCTAssertEqual(harness.statsStore.today.completedCount, 1)
+    }
+
+    func testJumpOverLunchExpiresMorningReminderWithoutAfternoonCooldown() throws {
+        let harness = makeHarness(date: try makeLocalDate(hour: 11, minute: 40)) {
+            $0.lunchPauseEnabled = true
+            $0.lunchStartMinutes = 720
+            $0.lunchEndMinutes = 780
+        }
+        defer { harness.cleanup() }
+        try harness.triggerReminder()
+        let id = try XCTUnwrap(harness.engine.activeReminderCycle?.id)
+        harness.move(to: try makeLocalDate(hour: 13, minute: 1))
+        XCTAssertEqual(harness.engine.phase, .accumulating)
+        XCTAssertEqual(harness.engine.accumulatedEligibleSeconds, 0)
+        XCTAssertEqual(harness.engine.opportunityCooldownSeconds, 0)
+        XCTAssertEqual(harness.notificationManager.cancelledCycleIDs, [id])
+        XCTAssertNil(harness.statsStore.latestPendingCycle)
+    }
+
+    func testOrdinaryRelaunchAfterDeadlineRemovesExpiredNotification() throws {
+        let defaults = makeDefaults()
+        let directory = temporaryDirectory()
+        let first = makeHarness(storageDirectory: directory, defaults: defaults)
+        defer { first.cleanup() }
+        try first.triggerReminder()
+        let id = try XCTUnwrap(first.engine.activeReminderCycle?.id)
+        let restarted = makeHarness(
+            storageDirectory: directory, defaults: defaults,
+            date: first.clock.now.addingTimeInterval(ReminderTiming.responseWindow + 1)
+        )
+        restarted.start()
+        XCTAssertNil(restarted.engine.activeReminderCycle)
+        XCTAssertEqual(restarted.notificationManager.cancelledCycleIDs, [id])
     }
 
     func testLongSleepCancelsGuideAndDoesNotScore() {
@@ -1272,9 +1613,9 @@ final class ReminderEngineTests: XCTestCase {
         harness.advance(by: 20)
         let sleptAt = harness.clock.now
 
-        harness.engine.systemWillSleep(at: sleptAt)
+        harness.engine.suspensionDidBegin(.sleep, at: sleptAt)
         harness.clock.now = sleptAt.addingTimeInterval(10 * 60)
-        harness.engine.suspensionDidEnd(at: harness.clock.now)
+        harness.engine.suspensionDidEnd(.sleep, at: harness.clock.now)
 
         XCTAssertNotEqual(harness.engine.phase, .guiding)
         XCTAssertEqual(harness.statsStore.today.dailyGoalActivityCount, 0)
@@ -1444,6 +1785,78 @@ final class ReminderEngineTests: XCTestCase {
         XCTAssertEqual(restarted.engine.accumulatedEligibleSeconds, 4 * 60)
         XCTAssertEqual(restarted.engine.remainingInterval, 60)
         restarted.cleanup()
+    }
+
+    func testRestartAfterLunchStartsFreshEvenIfMorningIntervalWasNearlyDue() throws {
+        let defaults = makeDefaults()
+        let directory = temporaryDirectory()
+        let configure: (inout AppSettings) -> Void = {
+            $0.intervalMinutes = 50
+            $0.lunchPauseEnabled = true
+            $0.lunchStartMinutes = 12 * 60
+            $0.lunchEndMinutes = 13 * 60 + 30
+        }
+        let first = makeHarness(
+            storageDirectory: directory, defaults: defaults,
+            date: try makeLocalDate(hour: 11, minute: 10), configure: configure
+        )
+        defer { first.cleanup() }
+        first.start()
+        first.advance(by: 49 * 60)
+        XCTAssertEqual(first.engine.accumulatedEligibleSeconds, 49 * 60)
+
+        let restarted = makeHarness(
+            storageDirectory: directory, defaults: defaults,
+            date: try makeLocalDate(hour: 13, minute: 30), configure: configure
+        )
+        restarted.start()
+        XCTAssertEqual(restarted.engine.accumulatedEligibleSeconds, 0)
+        restarted.advance(by: 60)
+        XCTAssertEqual(restarted.engine.nextReminderAt, try makeLocalDate(hour: 14, minute: 20))
+        XCTAssertEqual(restarted.presenter.presentedCount, 0)
+    }
+
+    func testRestartOnAnotherDayDiscardsExpiredOpportunityCooldown() throws {
+        let defaults = makeDefaults()
+        let directory = temporaryDirectory()
+        let first = makeHarness(
+            storageDirectory: directory, defaults: defaults,
+            date: try makeLocalDate(hour: 10, minute: 0)
+        )
+        defer { first.cleanup() }
+        try first.triggerReminder()
+        first.advance(by: ReminderTiming.responseWindow + 1)
+        first.advance(by: 120)
+        XCTAssertEqual(first.engine.opportunityCooldownSeconds, 180)
+
+        let restarted = makeHarness(
+            storageDirectory: directory, defaults: defaults,
+            date: try makeLocalDate(day: 2, hour: 9, minute: 0)
+        )
+        restarted.start()
+        XCTAssertEqual(restarted.engine.accumulatedEligibleSeconds, 0)
+        XCTAssertEqual(restarted.engine.opportunityCooldownSeconds, 0)
+        XCTAssertEqual(restarted.engine.remainingInterval, 5 * 60)
+    }
+
+    func testLegacyCheckpointOnlyRestoresProgressWithEvidenceOfContinuousSchedule() throws {
+        let defaults = makeDefaults()
+        let harness = makeHarness(defaults: defaults, date: try makeLocalDate(hour: 10, minute: 0))
+        defer { harness.cleanup() }
+        let store = ReminderSessionStateStore(defaults: defaults)
+        store.saveCheckpoint(.init(accumulatedEligibleSeconds: 300, opportunityCooldownSeconds: 120))
+        harness.start()
+        XCTAssertEqual(harness.engine.accumulatedEligibleSeconds, 0)
+        XCTAssertEqual(harness.engine.opportunityCooldownSeconds, 0)
+
+        store.saveCheckpoint(.init(
+            accumulatedEligibleSeconds: 300, opportunityCooldownSeconds: 0,
+            automaticReminderWaitingSince: harness.clock.now.addingTimeInterval(-50)
+        ))
+        harness.start()
+        XCTAssertEqual(harness.engine.phase, .waitingForIdle)
+        harness.advance(by: 10)
+        XCTAssertEqual(harness.engine.phase, .menuBarOnly)
     }
 
     func testRestartCancelsInProgressGuideWithoutScoring() throws {

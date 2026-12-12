@@ -572,7 +572,6 @@ enum ActivityHistoryStore {
     }
 
     struct GuidedCompletionResult {
-        var day: ActivityDay
         var history: ActivityHistory
         var recoveredFromBackup: Bool
         var didApply: Bool
@@ -704,30 +703,36 @@ enum ActivityHistoryStore {
 
     static func completeGuidedActivity(
         activityID: UUID,
-        cycleID: UUID?,
+        startedCycle: ReminderCycleRecord?,
         guideStartedAt: Date,
         completedAt: Date,
         storageDirectory: URL? = nil
-    ) throws -> GuidedCompletionResult? {
+    ) throws -> GuidedCompletionResult {
         try SharedStorage.withExclusiveLock(storageDirectory: storageDirectory) { directory in
             let loadResult = try loadRecovering(from: directory)
             var history = loadResult.history
-            guard let mutation = history.completeGuidedActivity(
+            let mutation = history.completeGuidedActivity(
                 activityID: activityID,
-                cycleID: cycleID,
+                cycleID: startedCycle?.id,
                 guideStartedAt: guideStartedAt,
                 completedAt: completedAt
-            ) else {
-                return nil
-            }
-            if mutation.didApply {
+            )
+            if mutation?.didApply == true {
                 try saveUnlocked(history, to: directory)
+            } else if mutation == nil, var previous = startedCycle,
+                      previous.outcome == .pending, previous.guideStartedAt == guideStartedAt {
+                // The Widget may have already restored the backup. Retire only
+                // the exact pre-guide record, never a newer writer's version.
+                previous.guideStartedAt = nil
+                if history.reminderCycle(id: previous.id) == previous {
+                    _ = history.resolveReminderCycle(id: previous.id, outcome: .expired, at: completedAt)
+                    try saveUnlocked(history, to: directory)
+                }
             }
             return GuidedCompletionResult(
-                day: mutation.day,
                 history: history,
                 recoveredFromBackup: loadResult.recoveredFromBackup,
-                didApply: mutation.didApply
+                didApply: mutation?.didApply == true
             )
         }
     }

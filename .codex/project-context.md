@@ -117,14 +117,16 @@ dynamic content require more room.
 - `recordManualActivity()` is available while reminders are running with no pending response. A completed proactive guide normally preserves the existing reminder deadline while its eligible 60 seconds continue advancing the cadence clock.
 - If a proactive guide completes with no more than 10 minutes remaining, it satisfies the upcoming reminder without creating a reminder opportunity and starts a fresh interval. A prompted guide completion always resolves its reminder cycle and starts a fresh interval.
 - Cancelling a proactive guide records no activity and preserves the cadence; if the cadence became due during the guide, normal reminder delivery resumes after dismissal.
+- Cancelling a prompted guide marks that opportunity skipped and starts a full cooldown in the same work period. A rejected history write closes the guide without announcing a successful completion.
+- Sleep, screen lock, and session inactivity freeze the work clock until all overlapping sources end. A short lock advances an active guide only for time spent awake. The popup and Widget share the adjusted guide deadline.
 - A proactive guide that crosses out of an allowed work period still records the completed activity, while cadence reset and the completion feedback follow the existing work-schedule rules instead of promising an unchanged reminder time.
 - Snooze is currently 5 minutes by default and reuses the current cycle, so repeated snoozes do not add response-rate opportunities.
 - Popup actions are handled through `ReminderAction`.
 - Indefinite and timed pause state is persisted by `ReminderSessionStateStore` and restored after relaunch.
 - Popup and system notification delivery for one trigger share a single cycle. A popup establishes the opportunity immediately; notification-only mode establishes it only after confirmed delivery and keeps a menu-panel completion entry until the next cycle.
 - A pending cycle expires when the next cycle begins, work hours end, or the date changes. Pause and reminder disable settle it as skipped. Notification failure without a popup creates no opportunity.
-- Pending and snoozed cycles are restored after relaunch without changing their ID or original deadline; stale pending cycles are settled once.
-- When the remaining interval no longer fits in the current workday, the next reminder keeps its carried-over allowed-work time but the UI enters `outsideHours` instead of showing a cross-night wall-clock countdown. The countdown resumes at the next workday start.
+- Pending and snoozed cycles retain their ID and deadline on ordinary relaunch. A persisted short suspension freezes the remaining window once. Stale cycles expire and their delivered notifications are removed.
+- A fresh interval starts after lunch or a day boundary. On relaunch, only a checkpoint from the same continuous work period can restore work or cooldown progress. Legacy waiting timestamps can establish that period. Otherwise the first upgrade discards undated progress while retaining pause settings and history.
 
 Scheduling depends on `AppSettings`:
 

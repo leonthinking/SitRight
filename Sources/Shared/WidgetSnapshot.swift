@@ -211,6 +211,9 @@ struct WidgetSnapshot: Codable, Equatable {
     )
 
     func progress(at date: Date = Date()) -> Double {
+        if phase == .guiding, let guideEndsAt {
+            return min(max(1 - guideEndsAt.timeIntervalSince(date) / 60, 0), 1)
+        }
         if phase == .guiding, let guideStartedAt {
             let elapsed = max(date.timeIntervalSince(guideStartedAt), 0)
             return min(elapsed / 60, 1)

@@ -1379,6 +1379,7 @@ final class MenuPanelPresentationTests: XCTestCase {
         }
         let view = SettingsPanelView()
             .defaultAppStorage(defaults)
+            .environment(\.accessibilityEnabled, true)
             .environmentObject(settingsStore)
             .environmentObject(
                 NotificationManager(
@@ -1406,22 +1407,32 @@ final class MenuPanelPresentationTests: XCTestCase {
         window.contentViewController = hostingController
         window.setContentSize(SettingsWindowSizingPolicy.defaultContentSize)
 
+        defer {
+            window.contentViewController = nil
+            window.close()
+        }
         func assertAligned(language: AppLanguage) throws {
             settingsStore.update { $0.language = language }
+            window.contentView?.layoutSubtreeIfNeeded()
             RunLoop.main.run(until: Date().addingTimeInterval(0.1))
             window.contentView?.layoutSubtreeIfNeeded()
-
-            let visiblePopUpButtons = hostingController.view
-                .descendants(ofType: NSPopUpButton.self)
-                .filter { button in
-                    sequence(first: button as NSView?, next: { $0?.superview })
-                        .compactMap { $0 }
-                        .allSatisfy { !$0.isHidden }
-                }
-            XCTAssertGreaterThanOrEqual(visiblePopUpButtons.count, 7)
-            let trailingEdges = visiblePopUpButtons.map {
-                $0.convert($0.bounds, to: hostingController.view).maxX
+            // SwiftUI can draw menu pickers without creating NSPopUpButton
+            // subviews. Hit-test the trailing column in the hosted form's own
+            // accessibility tree, using screen coordinates for every frame.
+            let form = hostingController.view
+            let bounds = form.accessibilityFrame()
+            var visiblePopUpButtons: [(title: String, frame: CGRect)] = []
+            for y in stride(from: bounds.minY, to: bounds.maxY, by: 8) {
+                let point = CGPoint(x: bounds.maxX - 50, y: y)
+                guard let element = form.accessibilityHitTest(point) as AnyObject?,
+                      element.accessibilityRole?() == .popUpButton,
+                      let frame = element.accessibilityFrame?(),
+                      let title = (element.accessibilityValue?() as Any?) as? String,
+                      !visiblePopUpButtons.contains(where: { $0.frame == frame }) else { continue }
+                visiblePopUpButtons.append((title, frame))
             }
+            XCTAssertGreaterThanOrEqual(visiblePopUpButtons.count, 7)
+            let trailingEdges = visiblePopUpButtons.map { $0.frame.maxX }
             let minimumTrailingEdge = try XCTUnwrap(trailingEdges.min())
             let maximumTrailingEdge = try XCTUnwrap(trailingEdges.max())
             XCTAssertEqual(minimumTrailingEdge, maximumTrailingEdge, accuracy: 1)
@@ -1444,21 +1455,17 @@ final class MenuPanelPresentationTests: XCTestCase {
             })
             XCTAssertTrue(expectedTimes.isSubset(of: selectedTitles))
             for button in visiblePopUpButtons {
-                let frameInHostingView = button.convert(
-                    button.bounds,
-                    to: hostingController.view
-                )
                 XCTAssertTrue(
-                    hostingController.view.bounds.contains(frameInHostingView),
+                    bounds.contains(button.frame),
                     "The complete popup must remain inside the visible Form area"
                 )
                 let titleWidth = (button.title as NSString).size(
                     withAttributes: [
-                        .font: button.font ?? NSFont.systemFont(ofSize: NSFont.systemFontSize)
+                        .font: NSFont.systemFont(ofSize: NSFont.systemFontSize)
                     ]
                 ).width
                 XCTAssertGreaterThanOrEqual(
-                    button.bounds.width,
+                    button.frame.width,
                     titleWidth + 18,
                     "Popup should display its complete selected value without truncation"
                 )
@@ -1468,9 +1475,6 @@ final class MenuPanelPresentationTests: XCTestCase {
         try assertAligned(language: .systemDefault)
         try assertAligned(language: .simplifiedChinese)
         try assertAligned(language: .english)
-
-        window.contentViewController = nil
-        window.close()
     }
 
     func testActionModeUsesContextualRunningAndReminderActions() {

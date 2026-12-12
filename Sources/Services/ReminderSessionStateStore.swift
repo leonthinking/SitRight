@@ -12,6 +12,7 @@ struct ReminderRuntimeCheckpoint: Codable, Equatable {
     var opportunityCooldownSeconds: TimeInterval
     var automaticReminderWaitingSince: Date? = nil
     var menuBarOnlySince: Date? = nil
+    var sampledAt: Date? = nil
 
     static let empty = ReminderRuntimeCheckpoint(
         accumulatedEligibleSeconds: 0,
@@ -40,6 +41,7 @@ final class ReminderSessionStateStore {
         var suspensionIsSleep: Bool?
         var automaticReminderWaitingSince: Date?
         var menuBarOnlySince: Date?
+        var sampledAt: Date?
     }
 
     private let defaults: UserDefaults
@@ -106,7 +108,8 @@ final class ReminderSessionStateStore {
             accumulatedEligibleSeconds: max(persisted.accumulatedEligibleSeconds ?? 0, 0),
             opportunityCooldownSeconds: max(persisted.opportunityCooldownSeconds ?? 0, 0),
             automaticReminderWaitingSince: persisted.automaticReminderWaitingSince,
-            menuBarOnlySince: persisted.menuBarOnlySince
+            menuBarOnlySince: persisted.menuBarOnlySince,
+            sampledAt: persisted.sampledAt
         )
     }
 
@@ -123,6 +126,7 @@ final class ReminderSessionStateStore {
         persisted.opportunityCooldownSeconds = max(checkpoint.opportunityCooldownSeconds, 0)
         persisted.automaticReminderWaitingSince = checkpoint.automaticReminderWaitingSince
         persisted.menuBarOnlySince = checkpoint.menuBarOnlySince
+        persisted.sampledAt = checkpoint.sampledAt
         persist(persisted)
     }
 
@@ -190,33 +194,35 @@ final class ReminderSystemActivityMonitor {
 
     init(engine: ReminderEngine) {
         let workspaceCenter = NSWorkspace.shared.notificationCenter
+        // All callbacks use the main queue. Apply them synchronously so a sleep
+        // event cannot be processed after wake or reordered with a lock event.
         workspaceObservers.append(workspaceCenter.addObserver(
             forName: NSWorkspace.willSleepNotification,
             object: nil,
             queue: .main
-        ) { _ in
-            Task { @MainActor [weak engine] in engine?.systemWillSleep() }
+        ) { [weak engine] _ in
+            MainActor.assumeIsolated { engine?.suspensionDidBegin(.sleep) }
         })
         workspaceObservers.append(workspaceCenter.addObserver(
             forName: NSWorkspace.didWakeNotification,
             object: nil,
             queue: .main
-        ) { _ in
-            Task { @MainActor [weak engine] in engine?.suspensionDidEnd() }
+        ) { [weak engine] _ in
+            MainActor.assumeIsolated { engine?.suspensionDidEnd(.sleep) }
         })
         workspaceObservers.append(workspaceCenter.addObserver(
             forName: NSWorkspace.sessionDidResignActiveNotification,
             object: nil,
             queue: .main
-        ) { _ in
-            Task { @MainActor [weak engine] in engine?.sessionDidBecomeInactive() }
+        ) { [weak engine] _ in
+            MainActor.assumeIsolated { engine?.suspensionDidBegin(.sessionInactive) }
         })
         workspaceObservers.append(workspaceCenter.addObserver(
             forName: NSWorkspace.sessionDidBecomeActiveNotification,
             object: nil,
             queue: .main
-        ) { _ in
-            Task { @MainActor [weak engine] in engine?.suspensionDidEnd() }
+        ) { [weak engine] _ in
+            MainActor.assumeIsolated { engine?.suspensionDidEnd(.sessionInactive) }
         })
 
         let distributedCenter = DistributedNotificationCenter.default()
@@ -224,15 +230,15 @@ final class ReminderSystemActivityMonitor {
             forName: Notification.Name("com.apple.screenIsLocked"),
             object: nil,
             queue: .main
-        ) { _ in
-            Task { @MainActor [weak engine] in engine?.sessionDidBecomeInactive() }
+        ) { [weak engine] _ in
+            MainActor.assumeIsolated { engine?.suspensionDidBegin(.screenLocked) }
         })
         distributedObservers.append(distributedCenter.addObserver(
             forName: Notification.Name("com.apple.screenIsUnlocked"),
             object: nil,
             queue: .main
-        ) { _ in
-            Task { @MainActor [weak engine] in engine?.suspensionDidEnd() }
+        ) { [weak engine] _ in
+            MainActor.assumeIsolated { engine?.suspensionDidEnd(.screenLocked) }
         })
     }
 

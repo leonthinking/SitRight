@@ -188,8 +188,10 @@ final class ReminderEngine: ObservableObject {
     private var guideActivityID: UUID?
     private var guideCycleID: UUID?
     private var guideStartedAt: Date?
+    private var guideEndsAt: Date?
     private var suspensionStartedAt: Date?
-    private var suspensionIsSleep = false
+    private var activeSuspensions: [SuspensionReason: Date] = [:]
+    private var suspendedSleepDuration: TimeInterval = 0
     private var announcedGuideMilestones: Set<Int> = []
     private var lastPersistedCheckpoint: ReminderRuntimeCheckpoint?
 
@@ -228,22 +230,25 @@ final class ReminderEngine: ObservableObject {
         now = startDate
         _ = statsStore.refreshForCurrentDay(at: startDate)
         lastDateKey = ActivityDay.makeDateKey(for: startDate)
-        let checkpoint = sessionStateStore.loadCheckpoint()
+        var checkpoint = sessionStateStore.loadCheckpoint()
+        // Waiting timestamps also identify the work interval in older checkpoints.
+        // Without any timestamp, elapsed work cannot safely be attributed to this interval.
+        let origin = checkpoint.automaticReminderWaitingSince ?? checkpoint.menuBarOnlySince ?? checkpoint.sampledAt
+        if origin.map({
+            SchedulePolicy.isContinuouslyAllowed(from: $0, through: startDate, settings: settingsStore.settings)
+        }) != true {
+            checkpoint = .empty
+        }
         accumulatedEligibleSeconds = checkpoint.accumulatedEligibleSeconds
         opportunityCooldownSeconds = checkpoint.opportunityCooldownSeconds
         automaticReminderPresentation = nil
-        if let dueSince = checkpoint.automaticReminderWaitingSince ?? checkpoint.menuBarOnlySince {
-            if !SchedulePolicy.isContinuouslyAllowed(
-                from: dueSince, through: startDate, settings: settingsStore.settings
-            ) {
-                accumulatedEligibleSeconds = 0
-                opportunityCooldownSeconds = 0
-            } else if checkpoint.automaticReminderWaitingSince != nil {
-                automaticReminderPresentation = .waiting(since: dueSince)
-            } else if opportunityCooldownSeconds > 0 {
-                automaticReminderPresentation = .menuBarOnly(since: dueSince)
-            }
+        if let waitingSince = checkpoint.automaticReminderWaitingSince {
+            automaticReminderPresentation = .waiting(since: waitingSince)
+        } else if let menuBarOnlySince = checkpoint.menuBarOnlySince, opportunityCooldownSeconds > 0 {
+            automaticReminderPresentation = .menuBarOnly(since: menuBarOnlySince)
         }
+        var discardSuspendedCycle = false
+        var shortSuspensionStart: Date?
         if let suspension = sessionStateStore.loadSuspension() {
             // A process can be terminated while the machine is asleep or the
             // session is locked, so the matching wake notification is not
@@ -251,11 +256,15 @@ final class ReminderEngine: ObservableObject {
             // during restoration before accepting another eligible second.
             let suspensionDuration = max(startDate.timeIntervalSince(suspension.startedAt), 0)
             if suspensionDuration >= ReminderTiming.longSuspensionThreshold {
+                discardSuspendedCycle = true
                 accumulatedEligibleSeconds = 0
                 opportunityCooldownSeconds = 0
                 automaticReminderPresentation = nil
-            } else if case .waiting(let start) = automaticReminderPresentation {
-                automaticReminderPresentation = .waiting(since: start.addingTimeInterval(suspensionDuration))
+            } else if suspensionDuration > 0 {
+                shortSuspensionStart = suspension.startedAt
+                if case .waiting(let start) = automaticReminderPresentation {
+                    automaticReminderPresentation = .waiting(since: start.addingTimeInterval(suspensionDuration))
+                }
             }
             sessionStateStore.clearSuspension()
         }
@@ -277,13 +286,20 @@ final class ReminderEngine: ObservableObject {
         }
 
         if remindersEnabled, !isPaused {
-            let pendingCycleToRestore = statsStore.latestPendingCycle
+            if discardSuspendedCycle, let cycle = statsStore.latestPendingCycle {
+                notificationManager.cancelReminder(cycleID: cycle.id)
+            }
+            let pendingCycleToRestore = discardSuspendedCycle ? nil : statsStore.latestPendingCycle
             _ = statsStore.settlePendingReminderCycles(
                 except: pendingCycleToRestore?.id,
                 outcome: .expired,
                 at: startDate
             )
-            restorePendingReminderCycle(at: startDate)
+            if discardSuspendedCycle {
+                activeReminderCycle = nil
+            } else {
+                restorePendingReminderCycle(at: startDate, suspendedSince: shortSuspensionStart)
+            }
             refreshScheduleState(at: startDate)
         } else if remindersEnabled {
             automaticReminderPresentation = nil
@@ -349,7 +365,7 @@ final class ReminderEngine: ObservableObject {
                   statsStore.startReminderGuide(id: cycle.id, at: actionDate) else {
                 return
             }
-            activeReminderCycle = statsStore.latestPendingCycle
+            activeReminderCycle = statsStore.pendingCycle(id: cycle.id)
             guideCycleID = cycle.id
         } else {
             guard canRecordManualActivity else { return }
@@ -359,6 +375,8 @@ final class ReminderEngine: ObservableObject {
         pendingDeliveryID = nil
         guideActivityID = UUID()
         guideStartedAt = actionDate
+        let endsAt = actionDate.addingTimeInterval(ReminderTiming.guidedActivityDuration)
+        guideEndsAt = endsAt
         guideElapsedSeconds = 0
         announcedGuideMilestones.removeAll()
         phase = .guiding
@@ -373,7 +391,7 @@ final class ReminderEngine: ObservableObject {
         // its own visible countdown even when passive strong popups are off.
         reminderShowing = true
         reminderPresenter.presentGuide(
-            endsAt: actionDate.addingTimeInterval(ReminderTiming.guidedActivityDuration)
+            endsAt: endsAt
         ) { [weak self] action in
             self?.handleReminderAction(action)
         }
@@ -391,7 +409,8 @@ final class ReminderEngine: ObservableObject {
               let snoozedUntil = snoozeDate(at: actionDate, minutes: minutes) else { return }
         guard statsStore.snoozeReminderCycle(id: cycle.id, snoozedUntil: snoozedUntil) else { return }
 
-        activeReminderCycle = statsStore.latestPendingCycle
+        activeReminderCycle = statsStore.pendingCycle(id: cycle.id)
+        guard activeReminderCycle?.snoozedUntil == snoozedUntil else { return }
         notificationManager.cancelReminder(cycleID: cycle.id)
         clearActiveReminder()
         nextReminderAt = snoozedUntil
@@ -409,9 +428,10 @@ final class ReminderEngine: ObservableObject {
         resolveActiveReminder(as: .skipped, at: actionDate)
         clearActiveReminder()
 
-        let until = minutes.map { actionDate.addingTimeInterval(TimeInterval(max($0, 1) * 60)) }
-        setPauseState(until.map(ReminderPauseState.until) ?? .indefinite)
+        now = actionDate
         resetCadence()
+        let until = minutes.map { actionDate.addingTimeInterval(TimeInterval(max($0, 1)) * 60) }
+        setPauseState(until.map(ReminderPauseState.until) ?? .indefinite)
         updateTodaySnapshot(at: actionDate, eligibility: .paused)
         publishWidgetSnapshot()
     }
@@ -424,6 +444,8 @@ final class ReminderEngine: ObservableObject {
         resolveActiveReminder(as: .skipped, at: actionDate)
         clearActiveReminder()
 
+        now = actionDate
+        resetCadence()
         let tomorrow = Calendar.current.date(
             byAdding: .day,
             value: 1,
@@ -434,7 +456,6 @@ final class ReminderEngine: ObservableObject {
         } else {
             setPauseState(.indefinite)
         }
-        resetCadence()
         updateTodaySnapshot(at: actionDate, eligibility: .paused)
         publishWidgetSnapshot()
     }
@@ -687,7 +708,7 @@ final class ReminderEngine: ObservableObject {
         tick(at: nowProvider())
     }
 
-    func tick(at date: Date) {
+    func tick(at date: Date, enteringSuspension: Bool = false) {
         let previousState = state
         let previousPhase = phase
         let previousNextReminderAt = nextReminderAt
@@ -787,6 +808,9 @@ final class ReminderEngine: ObservableObject {
         }
 
         if !continuouslyAllowed, lastTickAt != nil {
+            // A delayed timer can skip the entire lunch interval.
+            resolveActiveReminder(as: .expired, at: date)
+            if reminderShowing { clearActiveReminder() }
             resetCadence()
         }
         let elapsed = continuouslyAllowed ? max(date.timeIntervalSince(lastTickAt ?? date), 0) : 0
@@ -799,6 +823,12 @@ final class ReminderEngine: ObservableObject {
             opportunityCooldownSeconds = max(opportunityCooldownSeconds - elapsed, 0)
         }
 
+        if enteringSuspension {
+            // Account for the awake fraction since the last timer callback
+            // without delivering a new reminder as the session locks.
+            persistRuntimeCheckpoint()
+            return
+        }
         if pendingDeliveryID != nil, automaticWaitHasExpired(at: date) {
             expireOpportunity(at: date, menuBarOnly: true)
         } else if let cycle = activeReminderCycle {
@@ -1100,21 +1130,40 @@ final class ReminderEngine: ObservableObject {
             if phase == .guiding {
                 let actionDate = nowProvider()
                 advanceProactiveCadenceDuringGuide(to: actionDate)
-                resolveActiveReminder(as: .skipped, at: actionDate)
-                cancelGuide()
-                clearActiveReminder()
-                lastTickAt = actionDate
-                lastTickWasAllowed = SchedulePolicy.isAllowed(
-                    actionDate,
-                    settings: settingsStore.settings
-                )
-                refreshScheduleState(at: actionDate)
-                persistRuntimeCheckpoint()
+                endUncompletedGuide(at: actionDate, cancelled: true)
                 publishWidgetSnapshot()
             } else {
                 clearActiveReminder()
             }
         }
+    }
+
+    private func endUncompletedGuide(at date: Date, cancelled: Bool) {
+        if let guideCycleID {
+            if cancelled, activeReminderCycle?.id == guideCycleID {
+                resolveActiveReminder(as: .skipped, at: date)
+            } else {
+                // The write failed or another process already owns the outcome.
+                // Do not settle the same cycle again from stale in-memory state.
+                activeReminderCycle = nil
+            }
+            if let start = guideStartedAt,
+               SchedulePolicy.isContinuouslyAllowed(
+                   from: start, through: date, settings: settingsStore.settings
+               ) {
+                accumulatedEligibleSeconds = reminderThreshold
+                opportunityCooldownSeconds = reminderThreshold
+                automaticReminderPresentation = nil
+            } else {
+                resetCadence()
+            }
+        }
+        cancelGuide()
+        clearActiveReminder()
+        lastTickAt = date
+        lastTickWasAllowed = SchedulePolicy.isAllowed(date, settings: settingsStore.settings)
+        refreshScheduleState(at: date)
+        persistRuntimeCheckpoint()
     }
 
     private func settingsDidChange(from oldSettings: AppSettings, to newSettings: AppSettings) {
@@ -1214,11 +1263,11 @@ final class ReminderEngine: ObservableObject {
             at: date,
             responseDeadline: responseDeadline
         ) else { return false }
-        activeReminderCycle = statsStore.latestPendingCycle
-        return activeReminderCycle?.id == id
+        activeReminderCycle = statsStore.pendingCycle(id: id)
+        return activeReminderCycle != nil
     }
 
-    private func restorePendingReminderCycle(at date: Date) {
+    private func restorePendingReminderCycle(at date: Date, suspendedSince: Date?) {
         guard let pendingCycle = statsStore.latestPendingCycle else {
             activeReminderCycle = nil
             return
@@ -1234,7 +1283,8 @@ final class ReminderEngine: ObservableObject {
                 at: restoredCycle.lastPresentedAt,
                 responseDeadline: legacyDeadline
             )
-            restoredCycle = statsStore.latestPendingCycle ?? restoredCycle
+            guard let updated = statsStore.pendingCycle(id: restoredCycle.id) else { return }
+            restoredCycle = updated
         }
 
         let isCurrentDay = Calendar.current.isDate(restoredCycle.firstTriggeredAt, inSameDayAs: date)
@@ -1244,19 +1294,27 @@ final class ReminderEngine: ObservableObject {
                 through: date,
                 settings: settingsStore.settings
               ) else {
-            _ = statsStore.resolveReminderCycle(id: restoredCycle.id, outcome: .expired, at: date)
-            activeReminderCycle = nil
+            activeReminderCycle = restoredCycle
+            resolveActiveReminder(as: .expired, at: date)
             return
         }
 
         if restoredCycle.guideStartedAt != nil {
-            _ = statsStore.resolveReminderCycle(id: restoredCycle.id, outcome: .expired, at: date)
-            activeReminderCycle = nil
+            activeReminderCycle = restoredCycle
+            resolveActiveReminder(as: .expired, at: date)
             accumulatedEligibleSeconds = reminderThreshold
             opportunityCooldownSeconds = reminderThreshold
             return
         }
 
+        if let suspendedSince, restoredCycle.lastPresentedAt <= suspendedSince,
+           let limit = restoredCycle.snoozedUntil?.addingTimeInterval(ReminderTiming.maximumInputWait)
+                ?? restoredCycle.responseDeadline,
+           suspendedSince <= limit,
+           statsStore.shiftReminderCycleWindow(id: restoredCycle.id, by: date.timeIntervalSince(suspendedSince)) {
+            guard let shifted = statsStore.pendingCycle(id: restoredCycle.id) else { return }
+            restoredCycle = shifted
+        }
         activeReminderCycle = restoredCycle
         if let snoozedUntil = restoredCycle.snoozedUntil, snoozedUntil > date {
             nextReminderAt = snoozedUntil
@@ -1275,12 +1333,7 @@ final class ReminderEngine: ObservableObject {
             nextReminderAt = cycleDeadline
             phase = .awaitingResponse
         } else {
-            _ = statsStore.resolveReminderCycle(
-                id: restoredCycle.id,
-                outcome: .expired,
-                at: date
-            )
-            activeReminderCycle = nil
+            resolveActiveReminder(as: .expired, at: date)
             accumulatedEligibleSeconds = reminderThreshold
             opportunityCooldownSeconds = reminderThreshold
         }
@@ -1315,6 +1368,7 @@ final class ReminderEngine: ObservableObject {
             responseDeadline: activeReminderCycle?.responseDeadline,
             snoozedUntil: activeReminderCycle?.snoozedUntil,
             guideStartedAt: guideStartedAt,
+            guideEndsAt: guideEndsAt,
             statusText: statusText,
             now: now
         )
@@ -1471,7 +1525,8 @@ final class ReminderEngine: ObservableObject {
         guard statsStore.markReminderCyclePresented(
             id: cycleID, at: date, responseDeadline: deadline
         ) else { return false }
-        activeReminderCycle = statsStore.latestPendingCycle
+        activeReminderCycle = statsStore.pendingCycle(id: cycleID)
+        guard activeReminderCycle?.responseDeadline == deadline else { return false }
         phase = .awaitingResponse
         state = .due
         nextReminderAt = deadline
@@ -1525,12 +1580,14 @@ final class ReminderEngine: ObservableObject {
         let wasProactive = guideCycleID == nil
         guard let activityID = guideActivityID,
               let startedAt = guideStartedAt,
+              activeReminderCycle?.id == guideCycleID,
               statsStore.completeGuidedActivity(
                 activityID: activityID,
-                cycleID: guideCycleID,
+                startedCycle: activeReminderCycle,
                 guideStartedAt: startedAt,
                 completedAt: date
               ) else {
+            endUncompletedGuide(at: date, cancelled: false)
             return
         }
         if let cycleID = guideCycleID {
@@ -1601,6 +1658,7 @@ final class ReminderEngine: ObservableObject {
         guideActivityID = nil
         guideCycleID = nil
         guideStartedAt = nil
+        guideEndsAt = nil
         guideElapsedSeconds = 0
         announcedGuideMilestones.removeAll()
     }
@@ -1725,7 +1783,8 @@ final class ReminderEngine: ObservableObject {
             accumulatedEligibleSeconds: min(max(accumulatedEligibleSeconds, 0), reminderThreshold),
             opportunityCooldownSeconds: min(max(opportunityCooldownSeconds, 0), reminderThreshold),
             automaticReminderWaitingSince: waitingSince,
-            menuBarOnlySince: automaticReminderPresentation?.menuBarOnlySince
+            menuBarOnlySince: automaticReminderPresentation?.menuBarOnlySince,
+            sampledAt: now
         )
         if let previous = lastPersistedCheckpoint,
            previous.automaticReminderWaitingSince == checkpoint.automaticReminderWaitingSince,
@@ -1774,29 +1833,38 @@ final class ReminderEngine: ObservableObject {
         }
     }
 
-    func systemWillSleep(at date: Date = Date()) {
-        guard suspensionStartedAt == nil else { return }
-        suspensionStartedAt = date
-        suspensionIsSleep = true
-        sessionStateStore.saveSuspension(startedAt: date, isSleep: true)
-        tick(at: date)
+    enum SuspensionReason {
+        case sleep, sessionInactive, screenLocked
     }
 
-    func sessionDidBecomeInactive(at date: Date = Date()) {
+    func suspensionDidBegin(_ reason: SuspensionReason, at date: Date = Date()) {
+        guard activeSuspensions[reason] == nil else { return }
+        activeSuspensions[reason] = date
         guard suspensionStartedAt == nil else { return }
+        tick(at: date, enteringSuspension: true)
         suspensionStartedAt = date
-        suspensionIsSleep = false
-        sessionStateStore.saveSuspension(startedAt: date, isSleep: false)
-        tick(at: date)
+        sessionStateStore.saveSuspension(startedAt: date, isSleep: reason == .sleep)
     }
 
-    func suspensionDidEnd(at date: Date = Date()) {
-        guard let suspensionStartedAt else { return }
+    func suspensionDidEnd(_ reason: SuspensionReason, at date: Date = Date()) {
+        guard let startedAt = activeSuspensions.removeValue(forKey: reason) else { return }
+        if reason == .sleep {
+            suspendedSleepDuration += max(date.timeIntervalSince(startedAt), 0)
+        }
+        // Wake and unlock are separate events. Only the last matching event
+        // ends the frozen interval, even if the machine slept several times.
+        guard activeSuspensions.isEmpty, let suspensionStartedAt else { return }
         let duration = max(date.timeIntervalSince(suspensionStartedAt), 0)
-        let wasSleep = suspensionIsSleep
+        let sleepDuration = min(suspendedSleepDuration, duration)
         self.suspensionStartedAt = nil
-        suspensionIsSleep = false
+        suspendedSleepDuration = 0
         sessionStateStore.clearSuspension()
+
+        if isPaused || !settingsStore.settings.remindersEnabled {
+            // An explicit pause has its own wall-clock deadline.
+            tick(at: date)
+            return
+        }
 
         if duration >= ReminderTiming.longSuspensionThreshold {
             resolveActiveReminder(as: .expired, at: date)
@@ -1806,32 +1874,49 @@ final class ReminderEngine: ObservableObject {
             phase = .accumulating
             state = .running
         } else {
-            if case .waiting(let start) = automaticReminderPresentation {
-                automaticReminderPresentation = .waiting(since: start.addingTimeInterval(duration))
+            let continuous = SchedulePolicy.isContinuouslyAllowed(
+                from: suspensionStartedAt, through: date, settings: settingsStore.settings
+            )
+            if !continuous {
+                if phase != .guiding {
+                    resolveActiveReminder(as: .expired, at: date)
+                    if reminderShowing { clearActiveReminder() }
+                }
+                resetCadence()
+            } else {
+                if case .waiting(let start) = automaticReminderPresentation {
+                    automaticReminderPresentation = .waiting(since: start.addingTimeInterval(duration))
+                }
+                // A started guide has already answered the reminder. Only its
+                // own deadline moves; leave the response history untouched.
+                if phase != .guiding, let cycle = activeReminderCycle,
+                   statsStore.shiftReminderCycleWindow(id: cycle.id, by: duration) {
+                    activeReminderCycle = statsStore.pendingCycle(id: cycle.id)
+                }
             }
-            if !wasSleep, phase == .guiding {
+            if phase == .guiding {
+                // A short lock may count toward a guide, but neither sleep nor
+                // locked time advances the eligible-work cadence.
                 guideElapsedSeconds = min(
-                    guideElapsedSeconds + duration,
+                    guideElapsedSeconds + (duration - sleepDuration),
                     ReminderTiming.guidedActivityDuration
                 )
-            }
-            if wasSleep, phase == .guiding {
-                let remainingGuideDuration = max(
-                    ReminderTiming.guidedActivityDuration - guideElapsedSeconds,
-                    0
-                )
-                reminderPresenter.updateGuide(
-                    endsAt: date.addingTimeInterval(remainingGuideDuration)
-                )
-            }
-            if let cycle = activeReminderCycle,
-               statsStore.shiftReminderCycleWindow(id: cycle.id, by: duration) {
-                activeReminderCycle = statsStore.latestPendingCycle
+                if isProactiveGuide {
+                    nextReminderAt = forecastReminder(
+                        at: date, after: max(remainingCadenceTime, opportunityCooldownSeconds)
+                    )
+                }
+                if sleepDuration > 0, guideElapsedSeconds < ReminderTiming.guidedActivityDuration {
+                    let endsAt = date.addingTimeInterval(remainingInterval)
+                    guideEndsAt = endsAt
+                    reminderPresenter.updateGuide(endsAt: endsAt)
+                }
             }
         }
         lastTickAt = date
         lastTickWasAllowed = SchedulePolicy.isAllowed(date, settings: settingsStore.settings)
         tick(at: date)
+        publishWidgetSnapshot()
     }
 }
 

@@ -22,11 +22,13 @@ final class WidgetSyncController {
         responseDeadline: Date? = nil,
         snoozedUntil: Date? = nil,
         guideStartedAt: Date? = nil,
+        guideEndsAt: Date? = nil,
         statusText: String,
         now: Date
     ) {
         let snapshot = WidgetSnapshot(
             updatedAt: now,
+            language: settings.language,
             nextReminderAt: nextReminderAt,
             intervalMinutes: settings.intervalMinutes,
             state: WidgetSnapshot.RunState(state),
@@ -46,7 +48,7 @@ final class WidgetSyncController {
             responseDeadline: responseDeadline,
             snoozedUntil: snoozedUntil,
             guideStartedAt: guideStartedAt,
-            guideEndsAt: guideStartedAt?.addingTimeInterval(ReminderTiming.guidedActivityDuration)
+            guideEndsAt: guideEndsAt ?? guideStartedAt?.addingTimeInterval(ReminderTiming.guidedActivityDuration)
         )
 
         guard lastSnapshot?.reloadRelevantFields != snapshot.reloadRelevantFields else {
@@ -69,6 +71,7 @@ final class WidgetSyncController {
 private extension WidgetSnapshot {
     var reloadRelevantFields: String {
         var fields = [
+            language.rawValue,
             state.rawValue,
             statusText,
             "\(completedCount)",
@@ -89,13 +92,19 @@ private extension WidgetSnapshot {
         fields.append(responseDeadline.map { String(Int($0.timeIntervalSince1970)) } ?? "nil")
         fields.append(snoozedUntil.map { String(Int($0.timeIntervalSince1970)) } ?? "nil")
         fields.append(guideStartedAt.map { String(Int($0.timeIntervalSince1970)) } ?? "nil")
+        fields.append(guideEndsAt.map { String(Int($0.timeIntervalSince1970)) } ?? "nil")
         return fields.joined(separator: "|")
     }
 }
 
 private extension WidgetSnapshot.ActivityPhase {
     init(_ phase: ReminderPhase) {
-        self = WidgetSnapshot.ActivityPhase(rawValue: phase.rawValue) ?? .accumulating
+        switch phase {
+        case .waitingForIdle, .menuBarOnly:
+            self = .overdue
+        default:
+            self = WidgetSnapshot.ActivityPhase(rawValue: phase.rawValue) ?? .accumulating
+        }
     }
 }
 

@@ -239,6 +239,18 @@ final class MenuPanelPresentationTests: XCTestCase {
             }
         }
 
+        settingsStore.update { $0.language = .english }
+        window.setContentSize(SettingsWindowSizingPolicy.defaultContentSize)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        window.contentView?.layoutSubtreeIfNeeded()
+        let englishScrollView = try XCTUnwrap(
+            hostingController.view.descendants(ofType: NSScrollView.self).first
+        )
+        XCTAssertLessThanOrEqual(
+            englishScrollView.documentView?.bounds.height ?? 0,
+            englishScrollView.contentView.bounds.height
+        )
+
         let sharedTabSize = NSSize(width: 520, height: 700)
         window.setContentSize(sharedTabSize)
         defaults.set(
@@ -283,26 +295,26 @@ final class MenuPanelPresentationTests: XCTestCase {
             encoding: .utf8
         )
 
-        XCTAssertTrue(settingsSource.contains("Section(\"版本更新\")"))
+        XCTAssertTrue(settingsSource.contains("language.text(\"版本更新\", \"Software updates\")"))
         XCTAssertTrue(settingsSource.contains("\"自动检查更新\""))
-        XCTAssertTrue(settingsSource.contains("Button(\"检查更新…\")"))
+        XCTAssertTrue(settingsSource.contains("language.text(\"检查更新…\", \"Check for Updates…\")"))
         XCTAssertTrue(settingsSource.contains("\"查看 GitHub Releases\""))
         XCTAssertTrue(settingsSource.contains("GitHub 社区预览版未经 Developer ID 公证"))
-        XCTAssertTrue(settingsSource.contains("Section(\"开源与社区\")"))
-        XCTAssertTrue(settingsSource.contains("title: \"开源协议\""))
+        XCTAssertTrue(settingsSource.contains("language.text(\"开源与社区\", \"Open source and community\")"))
+        XCTAssertTrue(settingsSource.contains("title: language.text(\"开源协议\""))
         XCTAssertTrue(settingsSource.contains("detail: \"MIT\""))
         XCTAssertTrue(settingsSource.contains("CommunityLinks.repositoryURL"))
         XCTAssertTrue(settingsSource.contains("\"给 SitRight 点个 Star 🌟\""))
         XCTAssertTrue(settingsSource.contains("CommunityLinks.featureRequestURL"))
-        XCTAssertTrue(settingsSource.contains("title: \"功能建议\""))
+        XCTAssertTrue(settingsSource.contains("title: language.text(\"功能建议\""))
         XCTAssertTrue(settingsSource.contains("CommunityLinks.bugReportURL"))
-        XCTAssertTrue(settingsSource.contains("title: \"报告问题\""))
+        XCTAssertTrue(settingsSource.contains("title: language.text(\"报告问题\""))
         XCTAssertTrue(settingsSource.contains("CommunityLinks.supportRequestURL"))
-        XCTAssertTrue(settingsSource.contains("title: \"使用帮助\""))
+        XCTAssertTrue(settingsSource.contains("title: language.text(\"使用帮助\""))
         XCTAssertTrue(settingsSource.contains("CommunityLinks.privacyURL"))
-        XCTAssertTrue(settingsSource.contains("title: \"隐私说明\""))
+        XCTAssertTrue(settingsSource.contains("title: language.text(\"隐私说明\""))
         XCTAssertTrue(settingsSource.contains("CommunityLinks.securityReportURL"))
-        XCTAssertTrue(settingsSource.contains("title: \"安全问题\""))
+        XCTAssertTrue(settingsSource.contains("title: language.text(\"安全问题\""))
         XCTAssertTrue(settingsSource.contains("isExternal: true"))
         XCTAssertTrue(settingsSource.contains("arrow.up.right.square"))
         XCTAssertEqual(
@@ -315,14 +327,14 @@ final class MenuPanelPresentationTests: XCTestCase {
             settingsSource.contains("Link(destination: CommunityLinks")
         )
         XCTAssertTrue(settingsSource.contains("需要 GitHub 账号"))
-        XCTAssertTrue(settingsSource.contains("title: \"第三方许可\""))
-        XCTAssertTrue(settingsSource.contains("LegalNoticeSheet(notice: notice)"))
-        XCTAssertTrue(settingsSource.contains("title: \"在线查看\\(notice.title)\""))
+        XCTAssertTrue(settingsSource.contains("title: language.text(\"第三方许可\""))
+        XCTAssertTrue(settingsSource.contains("LegalNoticeSheet(notice: notice, language: language)"))
+        XCTAssertTrue(settingsSource.contains("\"在线查看\\(notice.title(language: language))\""))
         XCTAssertTrue(settingsSource.contains(".keyboardShortcut(.cancelAction)"))
         XCTAssertFalse(settingsSource.contains("错误日志"))
         XCTAssertFalse(settingsSource.contains("请从打包后的 .app 启动后设置"))
-        XCTAssertTrue(settingsSource.contains("Button(\"重新检测\")"))
-        XCTAssertTrue(settingsSource.contains("Button(\"打开登录项…\")"))
+        XCTAssertTrue(settingsSource.contains("language.text(\"重新检测\", \"Check Again\")"))
+        XCTAssertTrue(settingsSource.contains("language.text(\"打开登录项…\", \"Open Login Items…\")"))
         XCTAssertTrue(
             settingsSource.contains(
                 "switch launchAtLoginController.recovery"
@@ -364,9 +376,10 @@ final class MenuPanelPresentationTests: XCTestCase {
             forKey: SettingsWindowSizingPolicy.migrationDefaultsKey
         )
 
+        let settingsStore = SettingsStore(defaults: defaults)
         let view = SettingsPanelView()
             .defaultAppStorage(defaults)
-            .environmentObject(SettingsStore(defaults: defaults))
+            .environmentObject(settingsStore)
             .environmentObject(
                 NotificationManager(
                     client: SettingsNotificationCenterClientStub()
@@ -405,6 +418,19 @@ final class MenuPanelPresentationTests: XCTestCase {
         XCTAssertLessThanOrEqual(
             documentHeight,
             visibleScrollView.contentView.bounds.height
+        )
+
+        settingsStore.update { $0.language = .english }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        window.contentView?.layoutSubtreeIfNeeded()
+        let englishVisibleScrollView = try XCTUnwrap(
+            hostingController.view
+                .descendants(ofType: NSScrollView.self)
+                .first(where: { !$0.isHidden })
+        )
+        XCTAssertLessThanOrEqual(
+            englishVisibleScrollView.documentView?.bounds.height ?? 0,
+            englishVisibleScrollView.contentView.bounds.height
         )
 
         window.contentViewController = nil
@@ -742,7 +768,7 @@ final class MenuPanelPresentationTests: XCTestCase {
                 NSSize(width: 300, height: 250),
                 maximumHeight: 552
             ),
-            NSSize(width: 420, height: 300)
+            NSSize(width: 420, height: 360)
         )
         XCTAssertEqual(
             ReminderPanelSizingPolicy.normalized(
@@ -762,13 +788,63 @@ final class MenuPanelPresentationTests: XCTestCase {
 
     @MainActor
     func testReminderPanelRetainsMeasuredSizeAfterHostingControllerAttachment() {
-        for isGuiding in [false, true] {
+        var cases: [(AppLanguage, Bool, Bool, String)] = [
+            (
+                .simplifiedChinese,
+                false,
+                false,
+                ReminderMessages.reminder(language: .simplifiedChinese)
+            ),
+            (
+                .simplifiedChinese,
+                true,
+                false,
+                ReminderMessages.guide(language: .simplifiedChinese)
+            ),
+            (
+                .english,
+                false,
+                false,
+                ReminderMessages.reminder(language: .english)
+            ),
+            (
+                .english,
+                true,
+                false,
+                ReminderMessages.guide(language: .english)
+            )
+        ]
+        let completionOutcomes: [ActivityGuideCompletionOutcome] = [
+            .reminderResponse,
+            .proactivePreservingCadence,
+            .proactiveSatisfyingUpcomingReminder,
+            .proactiveFollowingSchedule
+        ]
+        for language in AppLanguage.allCases {
+            cases.append(contentsOf: completionOutcomes.map { outcome in
+                (
+                    language,
+                    false,
+                    true,
+                    outcome.celebrationText(language: language)
+                )
+            })
+        }
+
+        for (language, isGuiding, isCompletion, message) in cases {
+            var layoutFrames: [ReminderPopupLayoutElement: CGRect] = [:]
             let guideEndsAt = isGuiding ? Date().addingTimeInterval(60) : nil
             let view = ReminderPopupView(
-                message: "按你的身体状况，换个姿势或活动 60 秒。",
+                message: message,
+                language: language,
                 isGuiding: isGuiding,
+                isCompletion: isCompletion,
                 guideEndsAt: guideEndsAt,
-                onAction: { _ in }
+                completionClosesAt: isCompletion ? Date().addingTimeInterval(6) : nil,
+                onAction: { _ in },
+                layoutObserver: { element, frame in
+                    layoutFrames[element] = frame
+                }
             )
             let hostingController = NSHostingController(rootView: view)
             hostingController.sizingOptions = ReminderPanelSizingPolicy.hostingSizingOptions
@@ -780,9 +856,12 @@ final class MenuPanelPresentationTests: XCTestCase {
             let contentSize = ReminderPanelSizingPolicy.normalized(measuredSize)
             let panel = ReminderPanelFactory.make(
                 contentViewController: hostingController,
-                contentSize: contentSize
+                contentSize: contentSize,
+                language: language
             )
 
+            panel.contentView?.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
             panel.contentView?.layoutSubtreeIfNeeded()
 
             XCTAssertEqual(
@@ -795,6 +874,64 @@ final class MenuPanelPresentationTests: XCTestCase {
                 contentSize.height,
                 ReminderPanelSizingPolicy.minimumHeight
             )
+            let expectedElements: [ReminderPopupLayoutElement]
+            if isCompletion {
+                expectedElements = [.message, .done]
+            } else if isGuiding {
+                expectedElements = [.message, .countdown, .cancel]
+            } else {
+                expectedElements = [
+                    .message,
+                    .completed,
+                    .snoozed,
+                    .pausedToday
+                ]
+            }
+            for element in expectedElements {
+                guard let frame = layoutFrames[element] else {
+                    XCTFail("Missing layout frame for \(element)")
+                    continue
+                }
+                XCTAssertGreaterThanOrEqual(
+                    frame.minX,
+                    -1,
+                    "\(element) must not be clipped at the leading edge"
+                )
+                XCTAssertLessThanOrEqual(
+                    frame.maxX,
+                    contentSize.width + 1,
+                    "\(element) must not be clipped at the trailing edge"
+                )
+            }
+            let visibleScrollViews = hostingController.view
+                .descendants(ofType: NSScrollView.self)
+                .filter { scrollView in
+                    sequence(first: scrollView as NSView?, next: { $0?.superview })
+                        .compactMap { $0 }
+                        .allSatisfy { !$0.isHidden }
+                        && scrollView.frame.height > 0
+                }
+            for scrollView in visibleScrollViews {
+                let documentHeight = scrollView.documentView?.bounds.height ?? 0
+                let viewportHeight = scrollView.contentView.bounds.height
+                let documentWidth = scrollView.documentView?.bounds.width ?? 0
+                let viewportWidth = scrollView.contentView.bounds.width
+                XCTAssertLessThanOrEqual(
+                    documentHeight,
+                    viewportHeight + 1,
+                    "Regular-size \(language.rawValue) popup "
+                        + "(guiding: \(isGuiding), completion: \(isCompletion)) "
+                        + "should not need scrolling; document \(documentHeight), "
+                        + "viewport \(viewportHeight)"
+                )
+                XCTAssertLessThanOrEqual(
+                    documentWidth,
+                    viewportWidth + 1,
+                    "Regular-size \(language.rawValue) popup content must not "
+                        + "be clipped horizontally; document \(documentWidth), "
+                        + "viewport \(viewportWidth)"
+                )
+            }
 
             if isGuiding {
                 RunLoop.main.run(until: Date().addingTimeInterval(1.1))
@@ -809,6 +946,22 @@ final class MenuPanelPresentationTests: XCTestCase {
 
             panel.close()
         }
+    }
+
+    @MainActor
+    func testAutomaticReminderPanelKeepsTheCurrentKeyboardFocus() throws {
+        let application = NSApplication.shared
+        let previousKeyWindow = application.keyWindow
+        let presenter = ReminderPresenter()
+        defer { presenter.dismiss() }
+
+        presenter.present(message: "Time to move") { _ in }
+        let panel = try XCTUnwrap(presenter.panel)
+
+        XCTAssertTrue(panel.styleMask.contains(.nonactivatingPanel))
+        XCTAssertTrue(panel.becomesKeyOnlyIfNeeded)
+        XCTAssertFalse(panel.isKeyWindow)
+        XCTAssertTrue(application.keyWindow === previousKeyWindow)
     }
 
     @MainActor
@@ -851,6 +1004,34 @@ final class MenuPanelPresentationTests: XCTestCase {
         )
         XCTAssertTrue(hostingController.rootView.isGuiding)
         XCTAssertEqual(hostingController.rootView.guideEndsAt, resumedDeadline)
+
+        presenter.dismiss()
+    }
+
+    @MainActor
+    func testReminderPresenterAppliesLanguageToVisibleGuideWithoutResizingPanel() throws {
+        let presenter = ReminderPresenter()
+        let deadline = Date().addingTimeInterval(60)
+
+        presenter.presentGuide(endsAt: deadline) { _ in }
+        let panel = try XCTUnwrap(presenter.panel)
+        let contentSize = panel.contentRect(forFrameRect: panel.frame).size
+
+        presenter.setLanguage(.english)
+
+        let hostingController = try XCTUnwrap(
+            panel.contentViewController as? NSHostingController<ReminderPopupView>
+        )
+        XCTAssertEqual(hostingController.rootView.language, .english)
+        XCTAssertEqual(
+            hostingController.rootView.message,
+            ReminderMessages.guide(language: .english)
+        )
+        XCTAssertEqual(hostingController.rootView.guideEndsAt, deadline)
+        XCTAssertEqual(
+            panel.contentRect(forFrameRect: panel.frame).size,
+            contentSize
+        )
 
         presenter.dismiss()
     }
@@ -911,9 +1092,8 @@ final class MenuPanelPresentationTests: XCTestCase {
         let contentSize = panel.contentRect(forFrameRect: panel.frame).size
 
         presenter.presentGuideCompletion(
-            message: ActivityGuideCompletionOutcome
-                .proactivePreservingCadence
-                .celebrationText
+            outcome: .proactivePreservingCadence,
+            language: .simplifiedChinese
         )
         panel.contentView?.layoutSubtreeIfNeeded()
 
@@ -927,6 +1107,8 @@ final class MenuPanelPresentationTests: XCTestCase {
             panel.contentViewController as? NSHostingController<ReminderPopupView>
         )
         XCTAssertTrue(completionController.rootView.isCompletion)
+        let closesAt = try XCTUnwrap(completionController.rootView.completionClosesAt)
+        XCTAssertEqual(closesAt.timeIntervalSinceNow, 6, accuracy: 0.5)
         XCTAssertEqual(
             completionController.rootView.message,
             ActivityGuideCompletionOutcome
@@ -934,7 +1116,24 @@ final class MenuPanelPresentationTests: XCTestCase {
                 .celebrationText
         )
 
-        completionController.rootView.onAction(.dismissed)
+        presenter.setLanguage(.english)
+        let englishCompletionController = try XCTUnwrap(
+            panel.contentViewController as? NSHostingController<ReminderPopupView>
+        )
+        XCTAssertEqual(englishCompletionController.rootView.language, .english)
+        XCTAssertEqual(englishCompletionController.rootView.completionClosesAt, closesAt)
+        XCTAssertEqual(
+            englishCompletionController.rootView.message,
+            ActivityGuideCompletionOutcome
+                .proactivePreservingCadence
+                .celebrationText(language: .english)
+        )
+        XCTAssertEqual(
+            panel.contentRect(forFrameRect: panel.frame).size,
+            contentSize
+        )
+
+        englishCompletionController.rootView.onAction(.dismissed)
 
         XCTAssertTrue(receivedActions.isEmpty)
         XCTAssertNil(presenter.panel)
@@ -942,25 +1141,164 @@ final class MenuPanelPresentationTests: XCTestCase {
     }
 
     @MainActor
-    func testReminderPopupUsesInternalScrollAtAccessibilitySize() {
+    func testEnglishReminderPopupUsesUsableInternalScrollAtAccessibilitySize() throws {
+        var layoutFrames: [ReminderPopupLayoutElement: CGRect] = [:]
         let view = ReminderPopupView(
-            message: "按你的身体状况，换个姿势或活动 60 秒。",
-            onAction: { _ in }
+            message: ReminderMessages.guide(language: .english),
+            language: .english,
+            isGuiding: true,
+            guideEndsAt: Date().addingTimeInterval(60),
+            onAction: { _ in },
+            layoutObserver: { element, frame in
+                layoutFrames[element] = frame
+            }
         )
         .environment(\.dynamicTypeSize, .accessibility5)
         let hostingController = NSHostingController(rootView: view)
         hostingController.sizingOptions = ReminderPanelSizingPolicy.hostingSizingOptions
-
-        let constrainedSize = hostingController.sizeThatFits(
-            in: NSSize(width: 420, height: 240)
+        let maximumHeight: CGFloat = 240
+        let measuredSize = hostingController.sizeThatFits(
+            in: ReminderPanelSizingPolicy.fittingConstraint(
+                maximumHeight: maximumHeight
+            )
         )
+        let contentSize = ReminderPanelSizingPolicy.normalized(
+            measuredSize,
+            maximumHeight: maximumHeight
+        )
+        let panel = ReminderPanelFactory.make(
+            contentViewController: hostingController,
+            contentSize: contentSize,
+            language: .english
+        )
+        defer { panel.close() }
 
-        XCTAssertEqual(constrainedSize.width, 420)
-        XCTAssertLessThanOrEqual(constrainedSize.height, 240)
+        panel.contentView?.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        panel.contentView?.layoutSubtreeIfNeeded()
+
+        XCTAssertEqual(contentSize, NSSize(width: 420, height: maximumHeight))
+        let scrollView = try XCTUnwrap(
+            hostingController.view
+                .descendants(ofType: NSScrollView.self)
+                .first(where: { scrollView in
+                    sequence(first: scrollView as NSView?, next: { $0?.superview })
+                        .compactMap { $0 }
+                        .allSatisfy { !$0.isHidden }
+                        && scrollView.frame.height > 0
+                })
+        )
+        let documentHeight = scrollView.documentView?.bounds.height ?? 0
+        let viewportHeight = scrollView.contentView.bounds.height
+        let documentWidth = scrollView.documentView?.bounds.width ?? 0
+        let viewportWidth = scrollView.contentView.bounds.width
+        XCTAssertGreaterThan(documentHeight, viewportHeight)
+        XCTAssertLessThanOrEqual(documentWidth, viewportWidth + 1)
+
+        let maximumScrollY = max(documentHeight - viewportHeight, 0)
+        scrollView.contentView.scroll(to: NSPoint(x: 0, y: maximumScrollY))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+        panel.contentView?.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        panel.contentView?.layoutSubtreeIfNeeded()
+        XCTAssertEqual(
+            scrollView.contentView.bounds.origin.y,
+            maximumScrollY,
+            accuracy: 1
+        )
+        let cancelFrame = try XCTUnwrap(layoutFrames[.cancel])
+        let viewport = try XCTUnwrap(layoutFrames[.scrollViewport])
+        XCTAssertTrue(
+            viewport.intersects(cancelFrame),
+            "Cancel break must be visible after scrolling to the bottom; "
+                + "button \(cancelFrame), viewport \(viewport)"
+        )
+        XCTAssertGreaterThan(cancelFrame.width, 0)
+        XCTAssertGreaterThan(cancelFrame.height, 0)
     }
 
-    func testTimePickerOptionsPreserveLegacyNonStepSelection() {
-        let options = TimePickerOptions.values(
+    @MainActor
+    func testCompletionButtonCountdownRoundsUpAndStopsAtZeroInBothLanguages() {
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        for language in [AppLanguage.simplifiedChinese, .english] {
+            let view = ReminderPopupView(
+                message: "",
+                language: language,
+                isCompletion: true,
+                completionClosesAt: start.addingTimeInterval(6),
+                onAction: { _ in }
+            )
+            for (elapsed, seconds) in [(0.0, 6), (0.1, 6), (1.0, 5), (5.9, 1), (6.0, 0), (7.0, 0)] {
+                XCTAssertEqual(
+                    view.completionButtonTitle(at: start.addingTimeInterval(elapsed)),
+                    language.text("知道了（\(seconds) 秒）", "Done (\(seconds)s)")
+                )
+            }
+        }
+    }
+
+    @MainActor
+    func testCompletionAutomaticallyClosesAtOriginalDeadlineAfterLanguageChange() async throws {
+        let presenter = ReminderPresenter()
+        defer { presenter.dismiss() }
+        var actions: [ReminderAction] = []
+        presenter.presentGuide(endsAt: Date().addingTimeInterval(60)) { actions.append($0) }
+        presenter.presentGuideCompletion(outcome: .proactiveFollowingSchedule, language: .english)
+        let panel = try XCTUnwrap(presenter.panel)
+        let controller = try XCTUnwrap(
+            panel.contentViewController as? NSHostingController<ReminderPopupView>
+        )
+        let closesAt = try XCTUnwrap(controller.rootView.completionClosesAt)
+        try await Task.sleep(for: .seconds(2))
+        XCTAssertTrue(presenter.panel === panel)
+        presenter.setLanguage(.simplifiedChinese)
+        try await Task.sleep(for: .seconds(max(closesAt.timeIntervalSinceNow, 0) + 0.25))
+
+        XCTAssertNil(presenter.panel)
+        XCTAssertFalse(panel.isVisible)
+        XCTAssertTrue(actions.isEmpty)
+    }
+
+    @MainActor
+    func testDismissedCompletionTimerCannotCloseNewGuide() async throws {
+        let presenter = ReminderPresenter()
+        defer { presenter.dismiss() }
+        presenter.presentGuide(endsAt: Date().addingTimeInterval(60)) { _ in }
+        presenter.presentGuideCompletion(outcome: .proactiveFollowingSchedule, language: .english)
+        let panel = try XCTUnwrap(presenter.panel)
+        let controller = try XCTUnwrap(
+            panel.contentViewController as? NSHostingController<ReminderPopupView>
+        )
+        let closesAt = try XCTUnwrap(controller.rootView.completionClosesAt)
+        controller.rootView.onAction(.dismissed)
+        var actions: [ReminderAction] = []
+        presenter.presentGuide(endsAt: Date().addingTimeInterval(60)) { actions.append($0) }
+        let newPanel = try XCTUnwrap(presenter.panel)
+        try await Task.sleep(for: .seconds(max(closesAt.timeIntervalSinceNow, 0) + 0.25))
+
+        XCTAssertTrue(presenter.panel === newPanel)
+        XCTAssertTrue(newPanel.isVisible)
+        XCTAssertTrue(actions.isEmpty)
+    }
+
+    func testOffHoursActionModePreservesAvailabilityWithoutChangingLayoutKind() {
+        for phase in [ReminderPhase.outsideSchedule, .accumulating, .overdue] {
+            for available in [true, false] {
+                let mode = TodayActionMode.resolve(
+                    phase: phase,
+                    state: .outsideHours,
+                    canRecordManualActivity: available,
+                    canSnooze: false,
+                    snoozedStatusText: ""
+                )
+                XCTAssertEqual(mode, .outsideHours(canRecordManualActivity: available))
+                XCTAssertEqual(mode.layoutKind, .outsideHours)
+            }
+        }
+    }
+
+    func testSettingsValuePickerOptionsPreserveLegacyNonStepSelection() {
+        let options = SettingsValuePickerOptions.values(
             in: 0...(23 * 60),
             step: 30,
             including: 9 * 60 + 15
@@ -971,12 +1309,172 @@ final class MenuPanelPresentationTests: XCTestCase {
         XCTAssertTrue(options.contains(23 * 60))
         XCTAssertEqual(options, Array(Set(options)).sorted())
         XCTAssertFalse(
-            TimePickerOptions.values(
+            SettingsValuePickerOptions.values(
                 in: 60...120,
                 step: 30,
                 including: 30
             ).contains(30)
         )
+    }
+
+    func testSettingsValuePickerOptionsCoverDailyTargetAndCustomIntervalRanges() {
+        XCTAssertEqual(
+            SettingsValuePickerOptions.values(
+                in: 1...24,
+                step: 1,
+                including: 10
+            ),
+            Array(1...24)
+        )
+
+        let customIntervals = SettingsValuePickerOptions.values(
+            in: 5...240,
+            step: 5,
+            including: 37
+        )
+        XCTAssertTrue(customIntervals.contains(37))
+        XCTAssertEqual(customIntervals.first, 5)
+        XCTAssertEqual(customIntervals.last, 240)
+        XCTAssertEqual(customIntervals, Array(Set(customIntervals)).sorted())
+    }
+
+    func testSettingsValuePresentationLocalizesCompleteTrailingValues() {
+        XCTAssertEqual(
+            SettingsValuePresentation.dailyTarget(10, language: .simplifiedChinese),
+            "10 次"
+        )
+        XCTAssertEqual(
+            SettingsValuePresentation.dailyTarget(1, language: .english),
+            "1 time"
+        )
+        XCTAssertEqual(
+            SettingsValuePresentation.dailyTarget(10, language: .english),
+            "10 times"
+        )
+        XCTAssertEqual(
+            SettingsValuePresentation.intervalMinutes(35, language: .english),
+            "35 minutes"
+        )
+    }
+
+    @MainActor
+    func testProductionGeneralSettingsKeepsTrailingPickersRightAlignedInBothLanguages() throws {
+        let suiteName = "MenuPanelPresentationTests.valuePickerAlignment.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set(
+            true,
+            forKey: SettingsWindowSizingPolicy.migrationDefaultsKey
+        )
+
+        let settingsStore = SettingsStore(defaults: defaults)
+        settingsStore.update {
+            $0.intervalMinutes = 45
+            $0.dailyTarget = 10
+            $0.lunchPauseEnabled = true
+            $0.workStartMinutes = 9 * 60
+            $0.workEndMinutes = 19 * 60 + 30
+            $0.lunchStartMinutes = 11 * 60 + 30
+            $0.lunchEndMinutes = 13 * 60 + 30
+        }
+        let view = SettingsPanelView()
+            .defaultAppStorage(defaults)
+            .environment(\.accessibilityEnabled, true)
+            .environmentObject(settingsStore)
+            .environmentObject(
+                NotificationManager(
+                    client: SettingsNotificationCenterClientStub()
+                )
+            )
+            .environmentObject(
+                LaunchAtLoginController(
+                    service: SettingsLaunchAtLoginServiceStub()
+                )
+            )
+            .environmentObject(UpdateController(startsUpdater: false))
+        let hostingController = NSHostingController(rootView: view)
+        hostingController.sizingOptions = []
+        let window = NSWindow(
+            contentRect: NSRect(
+                origin: .zero,
+                size: SettingsWindowSizingPolicy.defaultContentSize
+            ),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentViewController = hostingController
+        window.setContentSize(SettingsWindowSizingPolicy.defaultContentSize)
+
+        defer {
+            window.contentViewController = nil
+            window.close()
+        }
+        func assertAligned(language: AppLanguage) throws {
+            settingsStore.update { $0.language = language }
+            window.contentView?.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+            window.contentView?.layoutSubtreeIfNeeded()
+            // SwiftUI can draw menu pickers without creating NSPopUpButton
+            // subviews. Hit-test the trailing column in the hosted form's own
+            // accessibility tree, using screen coordinates for every frame.
+            let form = hostingController.view
+            let bounds = form.accessibilityFrame()
+            var visiblePopUpButtons: [(title: String, frame: CGRect)] = []
+            for y in stride(from: bounds.minY, to: bounds.maxY, by: 8) {
+                let point = CGPoint(x: bounds.maxX - 50, y: y)
+                guard let element = form.accessibilityHitTest(point) as AnyObject?,
+                      element.accessibilityRole?() == .popUpButton,
+                      let frame = element.accessibilityFrame?(),
+                      let title = (element.accessibilityValue?() as Any?) as? String,
+                      !visiblePopUpButtons.contains(where: { $0.frame == frame }) else { continue }
+                visiblePopUpButtons.append((title, frame))
+            }
+            XCTAssertGreaterThanOrEqual(visiblePopUpButtons.count, 7)
+            let trailingEdges = visiblePopUpButtons.map { $0.frame.maxX }
+            let minimumTrailingEdge = try XCTUnwrap(trailingEdges.min())
+            let maximumTrailingEdge = try XCTUnwrap(trailingEdges.max())
+            XCTAssertEqual(minimumTrailingEdge, maximumTrailingEdge, accuracy: 1)
+
+            let selectedTitles = Set(visiblePopUpButtons.map(\.title))
+            let expectedLocalizedTitles: Set<String>
+            switch language {
+            case .systemDefault:
+                expectedLocalizedTitles = language.resolvedLanguage() == .simplifiedChinese
+                    ? ["45 分钟", "10 次", "自动（跟随系统）"]
+                    : ["45 minutes", "10 times", "Automatic (System Default)"]
+            case .simplifiedChinese:
+                expectedLocalizedTitles = ["45 分钟", "10 次", "简体中文"]
+            case .english:
+                expectedLocalizedTitles = ["45 minutes", "10 times", "English"]
+            }
+            XCTAssertTrue(expectedLocalizedTitles.isSubset(of: selectedTitles))
+            let expectedTimes = Set([9 * 60, 19 * 60 + 30, 11 * 60 + 30, 13 * 60 + 30].map {
+                TimeFormatting.clockText(for: $0, locale: language.locale)
+            })
+            XCTAssertTrue(expectedTimes.isSubset(of: selectedTitles))
+            for button in visiblePopUpButtons {
+                XCTAssertTrue(
+                    bounds.contains(button.frame),
+                    "The complete popup must remain inside the visible Form area"
+                )
+                let titleWidth = (button.title as NSString).size(
+                    withAttributes: [
+                        .font: NSFont.systemFont(ofSize: NSFont.systemFontSize)
+                    ]
+                ).width
+                XCTAssertGreaterThanOrEqual(
+                    button.frame.width,
+                    titleWidth + 18,
+                    "Popup should display its complete selected value without truncation"
+                )
+            }
+        }
+
+        try assertAligned(language: .systemDefault)
+        try assertAligned(language: .simplifiedChinese)
+        try assertAligned(language: .english)
     }
 
     func testActionModeUsesContextualRunningAndReminderActions() {
@@ -1044,7 +1542,7 @@ final class MenuPanelPresentationTests: XCTestCase {
                 canSnooze: false,
                 snoozedStatusText: ""
             ),
-            .outsideHours
+            .outsideHours(canRecordManualActivity: false)
         )
         XCTAssertEqual(
             TodayActionMode.resolve(
@@ -1226,6 +1724,79 @@ final class MenuPanelPresentationTests: XCTestCase {
             200
         )
         XCTAssertLessThan(TimerRingLayout.accessibilityDiameter, 370 - 32)
+        XCTAssertEqual(TimerRingLayout.compactSubtitleLineLimit, 2)
+        XCTAssertLessThan(
+            TimerRingLayout.compactSubtitleWidth,
+            TimerRingLayout.diameter - 2 * TimerRingLayout.strokeInset
+        )
+    }
+
+    func testTimerRingEnglishSubtitlesFitConfiguredTwoLineArea() {
+        let font = NSFont.systemFont(ofSize: NSFont.smallSystemFontSize)
+        let lineHeight = ceil(font.boundingRectForFont.height)
+        let longestSubtitles = [
+            "The next cycle starts when you finish",
+            "Original reminder unchanged",
+            "Waiting for next reminder",
+            "Waiting for reminder hours",
+            "Timer restarts when resumed"
+        ]
+
+        for subtitle in longestSubtitles {
+            let bounds = (subtitle as NSString).boundingRect(
+                with: NSSize(
+                    width: TimerRingLayout.compactSubtitleWidth,
+                    height: .greatestFiniteMagnitude
+                ),
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                attributes: [.font: font]
+            )
+            XCTAssertLessThanOrEqual(
+                ceil(bounds.height),
+                lineHeight * CGFloat(TimerRingLayout.compactSubtitleLineLimit),
+                "English timer subtitle should fit without truncation: \(subtitle)"
+            )
+        }
+    }
+
+    func testTimerRingEnglishTitlesFitAtConfiguredMinimumScale() {
+        let font = NSFont.systemFont(ofSize: 28, weight: .bold)
+        let titles = [
+            "Time to move",
+            "Snoozed 05:00",
+            "Waiting",
+            "Off hours",
+            "Paused",
+            "Off"
+        ]
+
+        for title in titles {
+            let width = (title as NSString).size(withAttributes: [.font: font]).width
+            XCTAssertLessThanOrEqual(
+                width * TimerRingLayout.compactTitleMinimumScale,
+                TimerRingLayout.compactTitleWidth,
+                "English timer title should fit inside the ring: \(title)"
+            )
+        }
+    }
+
+    func testTimerRingAccessibilityValueUsesSelectedLanguagePunctuation() {
+        XCTAssertEqual(
+            TimerRingAccessibility.value(
+                title: "04:32",
+                subtitle: "Next at 10:30 AM",
+                language: .english
+            ),
+            "04:32, Next at 10:30 AM"
+        )
+        XCTAssertEqual(
+            TimerRingAccessibility.value(
+                title: "04:32",
+                subtitle: "下次 10:30",
+                language: .simplifiedChinese
+            ),
+            "04:32，下次 10:30"
+        )
     }
 
     func testTodayProgressPresentationCollapsesEmptyBreakdown() {

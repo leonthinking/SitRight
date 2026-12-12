@@ -16,6 +16,11 @@ final class StatsStore: ObservableObject {
         history.latestPendingCycle
     }
 
+    func pendingCycle(id: UUID) -> ReminderCycleRecord? {
+        guard let cycle = history.reminderCycle(id: id), cycle.outcome == .pending else { return nil }
+        return cycle
+    }
+
     var latestActivityAt: Date? {
         history.latestActivityAt
     }
@@ -142,7 +147,7 @@ final class StatsStore: ObservableObject {
         // with older callers. The engine needs the stronger guarantee that the
         // cycle it is about to guide is still pending and has this guide start
         // marker after the App Group transaction completed.
-        return history.reminderCycle(id: id)?.guideStartedAt == date
+        return pendingCycle(id: id)?.guideStartedAt == date
     }
 
     @discardableResult
@@ -159,22 +164,20 @@ final class StatsStore: ObservableObject {
     @discardableResult
     func completeGuidedActivity(
         activityID: UUID,
-        cycleID: UUID?,
+        startedCycle: ReminderCycleRecord?,
         guideStartedAt: Date,
         completedAt: Date
     ) -> Bool {
         guard historyIsWritable else { return false }
 
         do {
-            guard let result = try ActivityHistoryStore.completeGuidedActivity(
+            let result = try ActivityHistoryStore.completeGuidedActivity(
                 activityID: activityID,
-                cycleID: cycleID,
+                startedCycle: startedCycle,
                 guideStartedAt: guideStartedAt,
                 completedAt: completedAt,
                 storageDirectory: historyStorageDirectory
-            ) else {
-                return false
-            }
+            )
             history = result.history
             today = history.day(for: currentDate)
             lastErrorMessage = result.recoveredFromBackup ? "活动记录已从备份恢复" : nil
@@ -315,9 +318,21 @@ final class StatsStore: ObservableObject {
         }
     }
 
+    func lastCompletedText(language: AppLanguage = .simplifiedChinese) -> String {
+        guard let date = today.lastCompletedAt else {
+            return language.text(
+                "今天还没有完成活动",
+                "No completed breaks today"
+            )
+        }
+        return language.text(
+            "上次完成 \(language.formattedTime(date))",
+            "Last completed at \(language.formattedTime(date))"
+        )
+    }
+
     var lastCompletedText: String {
-        guard let date = today.lastCompletedAt else { return "今天还没有完成活动" }
-        return "上次完成 \(date.formatted(date: .omitted, time: .shortened))"
+        lastCompletedText()
     }
 
     private func saveLegacyToday() {
